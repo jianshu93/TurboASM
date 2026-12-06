@@ -1,0 +1,62 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    name: String,
+    description: Option<String>,
+    sequence: Vec<u8>,
+    quality: Option<Vec<u8>>,
+}
+
+impl Record {
+    pub fn new(
+        name: String,
+        description: Option<String>,
+        sequence: Vec<u8>,
+        quality: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            sequence,
+            quality,
+        }
+    }
+
+    // Getters
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+    pub fn sequence(&self) -> &[u8] {
+        &self.sequence
+    }
+    pub fn quality(&self) -> Option<&[u8]> {
+        self.quality.as_deref()
+    }
+}
+
+/// Zero-copy view of a record
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefRecord<'a> {
+    pub head: &'a [u8], // Full header line (without > or @)
+    pub seq: &'a [u8],
+    pub qual: Option<&'a [u8]>,
+}
+
+impl<'a> RefRecord<'a> {
+    pub fn to_owned(&self) -> Record {
+        // split head into name and desc
+        let s = String::from_utf8_lossy(self.head);
+        let mut parts = s.splitn(2, |c: char| c.is_whitespace());
+        let name = parts.next().unwrap_or("").to_string();
+        let description = parts.next().map(|s| s.to_string());
+
+        Record {
+            name,
+            description,
+            sequence: self.seq.to_vec(),
+            quality: self.qual.map(|q| q.to_vec()),
+        }
+    }
+}

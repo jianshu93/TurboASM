@@ -1,0 +1,57 @@
+[package]
+name = "turboasm"
+version = "0.1.4"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Metagenome long-read assembly with windowed SIMD minimizers and multi-k minimizer de Bruijn graphs"
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "turboasm"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+anyhow = "1"
+clap = "~4.5.60"
+env_logger = "0.11"
+log = "0.4"
+libc = "0.2"
+needletail = { version = "0.7.3", default-features = false, features = ["flate2"] }
+num_cpus = "1.17"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+petgraph = "0.8"
+rayon = "=1.11.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+simd-minimizers = "=3.0.0"
+tempfile = "3"
+
+
+bincode = "1"
+bitflags = "2"
+hashbrown = { version = "0.15", features = ["serde"] }
+memchr = "2"
+thiserror = "2"
+wide = "=1.7.1"
+indicatif = "0.17"
+murmur3 = "0.5.2"
+
+[features]
+default = []
+poa-avx512 = []
+poa-scalar-dp = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
