@@ -7,7 +7,8 @@
 //! # Thread Safety
 //!
 //! `Aligner` is `Send + Sync` — wrap it in `Arc<Aligner>` to share across threads.
-//! Each call to `map_seq`/`map_pair` allocates lightweight per-call buffers internally.
+//! `map_seq`/`map_pair` allocate per-call buffers. Repeated single-read calls can
+//! instead keep one [`MappingSession`] per worker to reuse mapping scratch.
 
 use crate::mapper::align::extend::AlignmentContext;
 use crate::mapper::align::index::Index;
@@ -223,6 +224,24 @@ pub struct MapResult {
     pub mappings: Vec<Mapping>,
 }
 
+/// Worker-local reusable scratch for successive single-read mappings.
+///
+/// The mapping pipeline resets its query-dependent vectors on each call; the
+/// alignment buffer is overwritten for each target interval. No index, options,
+/// target names or result mappings belong to the session, so it can be reused
+/// with another [`Aligner`] or preset. Capacities live until the session drops.
+#[derive(Default)]
+pub struct MappingSession {
+    alignment: AlignmentContext,
+    mapping: MapContext,
+}
+
+impl MappingSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// High-level aligner wrapping an index and alignment parameters.
 ///
 /// Construct via [`Aligner::from_index`], [`Aligner::from_fasta`], or
@@ -230,6 +249,9 @@ pub struct MapResult {
 ///
 pub struct Aligner {
     index: Index,
+    /// Immutable target names shared by results without an O(target-count)
+    /// temporary name table or repeated target-name allocations per query.
+    target_names: Box<[Arc<str>]>,
     options: MapOptions,
     out_cfg: OutputConfig,
     /// Optional known-junction database (minimap2 `--junc-bed` equivalent),
@@ -483,8 +505,14 @@ impl AlignerBuilder {
             rg_id: None,
             split_mode: false,
         };
+        let target_names = index
+            .seqs
+            .iter()
+            .map(|target| Arc::from(target.name.as_str()))
+            .collect();
         Aligner {
             index,
+            target_names,
             options: opt,
             out_cfg,
             junc_db: None,
@@ -616,16 +644,35 @@ impl Aligner {
     ///
     /// Single-end only; ignored by [`Aligner::map_pair_with`].
     pub fn map_seq_with(&self, name: &str, seq: &[u8], opts: MapOpts) -> MapResult {
-        let mut ctx = AlignmentContext::new();
-        let mut map_ctx = MapContext::new();
+        self.map_seq_with_opts_and_session(name, seq, opts, &mut MappingSession::new())
+    }
+
+    /// Align a single-end read while reusing a worker-local mapping session.
+    pub fn map_seq_with_session(
+        &self,
+        name: &str,
+        seq: &[u8],
+        session: &mut MappingSession,
+    ) -> MapResult {
+        self.map_seq_with_opts_and_session(name, seq, MapOpts::default(), session)
+    }
+
+    /// Align with per-call output options and reusable worker-local scratch.
+    pub fn map_seq_with_opts_and_session(
+        &self,
+        name: &str,
+        seq: &[u8],
+        opts: MapOpts,
+        session: &mut MappingSession,
+    ) -> MapResult {
         let out = self.resolve_out_cfg(&opts);
         let mut pq = pipeline::process_query(
             &self.options,
             &self.index,
             name,
             seq,
-            &mut ctx,
-            &mut map_ctx,
+            &mut session.alignment,
+            &mut session.mapping,
             self.junc_db.as_ref(),
             &out,
         );
@@ -647,7 +694,14 @@ impl Aligner {
                 );
             }
         }
-        to_map_result(&pq, &self.index, &out, &self.options, seq.len())
+        to_map_result(
+            &pq,
+            &self.index,
+            &self.target_names,
+            &out,
+            &self.options,
+            seq.len(),
+        )
     }
 
     /// Align a paired-end read pair against the reference.
@@ -830,13 +884,11 @@ impl Aligner {
 fn to_map_result(
     pq: &pipeline::ProcessedQuery,
     mi: &Index,
+    target_names: &[Arc<str>],
     out: &OutputConfig,
     opt: &MapOptions,
     qlen: usize,
 ) -> MapResult {
-    // Cache Arc<str> per target to avoid cloning the name for each alignment
-    let mut name_cache: Vec<Option<Arc<str>>> = vec![None; mi.seqs.len()];
-
     let mappings = pq
         .results
         .iter()
@@ -874,9 +926,7 @@ fn to_map_result(
                 2 => Some(Strand::Reverse),
                 _ => None,
             };
-            let target_name = name_cache[r.ref_id]
-                .get_or_insert_with(|| Arc::from(mi.seqs[r.ref_id].name.as_str()))
-                .clone();
+            let target_name = Arc::clone(&target_names[r.ref_id]);
             Mapping {
                 target_name,
                 target_id: r.ref_id,

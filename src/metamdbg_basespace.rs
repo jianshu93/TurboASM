@@ -11,6 +11,7 @@
 //! selection preserve these exact parameters and emitted seeds.
 use crate::dedup::ContigRecord;
 use crate::io::reverse_complement;
+use crate::mapper::api::MappingSession;
 use crate::mapper::{Aligner, Preset, Strand, align::map::AlignFlags};
 use crate::metamdbg::MetaContig;
 use crate::metamdbg_postprocess::PreparedContig;
@@ -687,9 +688,10 @@ fn compute_alignments(
     index: &Aligner,
     reference_length: usize,
     query: &[u8],
+    session: &mut MappingSession,
 ) -> Result<Vec<Bounds>> {
     index
-        .map_seq("", query)
+        .map_seq_with_session("", query, session)
         .mappings
         .into_iter()
         .map(|mapping| {
@@ -858,6 +860,7 @@ struct PathBuilder<'a> {
     planned_map: HashMap<(usize, usize), Vec<Bounds>>,
     used: HashMap<(usize, usize), Bounds>,
     errors: HashMap<usize, bool>,
+    mapping_session: MappingSession,
     nanopore: bool,
     coverage: f32,
     cache_bytes: usize,
@@ -890,6 +893,7 @@ impl<'a> PathBuilder<'a> {
             planned_map: HashMap::new(),
             used: HashMap::new(),
             errors: HashMap::new(),
+            mapping_session: MappingSession::new(),
             nanopore,
             coverage,
             cache_bytes: 0,
@@ -920,14 +924,17 @@ impl<'a> PathBuilder<'a> {
             let reference = self.reads.get(&self.alignments[source])?;
             let query = self.reads.get(&self.alignments[self.positions[&pair.1]])?;
             let mapper = overlap_index(&reference, self.nanopore, false)?;
-            let mut bounds = compute_alignments(&mapper, reference.len(), &query)?;
+            let mut bounds =
+                compute_alignments(&mapper, reference.len(), &query, &mut self.mapping_session)?;
             self.alignment_count += 1;
+            // Error support uses this same MAP profile. Reuse the immutable
+            // index and full result before native planned bounds drop CIGARs.
+            self.erroneous_with_mapper(source, &reference, &mapper, Some((pair.1, &bounds)))?;
             // Native allAlignments stores bounds but no CIGAR elements.
             for alignment in &mut bounds {
                 alignment.cigar = Vec::new();
             }
             self.planned_map.insert(pair, bounds);
-            self.erroneous(source)?;
         }
         Ok(())
     }
@@ -939,15 +946,39 @@ impl<'a> PathBuilder<'a> {
         }
         let reference = self.reads.get(target)?;
         let mapper = overlap_index(&reference, self.nanopore, false)?;
+        self.erroneous_with_mapper(index, &reference, &mapper, None)
+    }
+    fn erroneous_with_mapper(
+        &mut self,
+        index: usize,
+        reference: &[u8],
+        mapper: &Aligner,
+        planned: Option<(usize, &[Bounds])>,
+    ) -> Result<bool> {
+        let id = self.alignments[index].read_id;
+        if let Some(&error) = self.errors.get(&id) {
+            return Ok(error);
+        }
         let mut coverage = vec![0u64; reference.len()];
         let mut mapped = vec![0u64; reference.len()];
         for candidate in sample_error_support(index, self.alignments) {
-            let query = self.reads.get(&self.alignments[candidate])?;
-            let alignments = compute_alignments(&mapper, reference.len(), &query)?;
+            let candidate = &self.alignments[candidate];
+            let computed;
+            let alignments = if let Some((read_id, bounds)) = planned
+                && read_id == candidate.read_id
+            {
+                bounds
+            } else {
+                let query = self.reads.get(candidate)?;
+                computed =
+                    compute_alignments(mapper, reference.len(), &query, &mut self.mapping_session)?;
+                &computed
+            };
+            // Count logical requests as before, including an exact MAP reuse.
             self.alignment_count += 1;
             let mut best = None;
             let mut length = 0;
-            for alignment in &alignments {
+            for alignment in alignments {
                 let span = alignment_span(alignment);
                 if span > length {
                     length = span;
@@ -994,7 +1025,7 @@ impl<'a> PathBuilder<'a> {
         &mut self,
         index: usize,
         reference: &[u8],
-        mapper: &Aligner,
+        mapper: &mut Option<Aligner>,
         excluded: &HashSet<usize>,
         mode: SuccessorMode,
     ) -> Result<Option<usize>> {
@@ -1038,7 +1069,15 @@ impl<'a> PathBuilder<'a> {
             let pair = (previous.read_id, self.alignments[j].read_id);
             if !self.planned_map.contains_key(&pair) && !self.cached.contains_key(&pair) {
                 let query = self.reads.get(&self.alignments[j])?;
-                let mut alignments = compute_alignments(mapper, reference.len(), &query)?;
+                if mapper.is_none() {
+                    *mapper = Some(overlap_index(reference, self.nanopore, true)?);
+                }
+                let mut alignments = compute_alignments(
+                    mapper.as_ref().unwrap(),
+                    reference.len(),
+                    &query,
+                    &mut self.mapping_session,
+                )?;
                 self.alignment_count += 1;
                 // Native cached successor bounds do not contain CIGARs.
                 for alignment in &mut alignments {
@@ -1123,11 +1162,13 @@ impl<'a> PathBuilder<'a> {
                 continue;
             }
             let reference = self.reads.get(&self.alignments[self.positions[&id]])?;
-            let mapper = overlap_index(&reference, self.nanopore, true)?;
+            // Most native planned pairs already have MAP bounds. Build this
+            // visit's separate AVA index only if an uncached query needs it.
+            let mut mapper = None;
             let mut next = self.best_successor(
                 i,
                 &reference,
-                &mapper,
+                &mut mapper,
                 &excluded,
                 SuccessorMode {
                     reference_only: true,
@@ -1139,7 +1180,7 @@ impl<'a> PathBuilder<'a> {
                 next = self.best_successor(
                     i,
                     &reference,
-                    &mapper,
+                    &mut mapper,
                     &excluded,
                     SuccessorMode {
                         reference_only: false,

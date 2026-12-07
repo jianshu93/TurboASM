@@ -1,5 +1,6 @@
 //! Native metaMDBG polishing windows, with minipoa providing Rust POA alignment.
 //! Quality edge support and read-count coverage are deliberately kept separate.
+use crate::mapper::api::MappingSession;
 use crate::mapper::{Aligner, Mapping, Preset, Strand};
 use crate::metamdbg_basespace::{BaseSpacePiece, ReadPartition, ReadPlacement};
 use crate::poa::{AlignedBase, Params, graph::Graph};
@@ -529,6 +530,15 @@ pub fn polish_window(backbone: &[u8], donors: &mut [Window], last: bool) -> Resu
     // The quality-weighted hash scans the complete donor. Cache each key once;
     // this stable sort retains the source tie order for identical keys.
     donors.sort_by_cached_key(|w| (w.start, w.hash()));
+    polish_ordered_window(backbone, donors, last)
+}
+
+// Both callers retain the original stable (start, hash) order. Keeping the
+// consensus kernel separate lets recruited donors reuse their immutable keys.
+fn polish_ordered_window(backbone: &[u8], donors: &[Window], last: bool) -> Result<Vec<u8>> {
+    if donors.len() < 2 {
+        return Ok(backbone.to_vec());
+    }
     if let Some(sequence) = exact_linear_consensus(backbone, donors, last) {
         return Ok(sequence);
     }
@@ -829,30 +839,42 @@ fn collect_read_mappings(
     Ok(output)
 }
 
-fn index_window(windows: &mut Vec<Window>, candidate: Window) {
+// A donor's bytes and score never change after collection. Keep selection keys
+// beside it so a full panel does not rehash every retained sequence for every
+// excess candidate. The public Window layout and observer API stay unchanged.
+#[derive(Clone)]
+struct RankedWindow {
+    window: Window,
+    distance: usize,
+    hash: u64,
+}
+impl RankedWindow {
+    fn new(window: Window) -> Self {
+        Self {
+            distance: window.sequence.len().abs_diff(500),
+            hash: window.hash(),
+            window,
+        }
+    }
+}
+
+fn index_window(windows: &mut Vec<RankedWindow>, candidate: Window) {
+    let candidate = RankedWindow::new(candidate);
     // Native maxWindowCopies=100 reserves one copy for the backbone.
     if windows.len() < 99 {
         windows.push(candidate);
         return;
     }
-    let distance = candidate.sequence.len().abs_diff(500);
+    let distance = candidate.distance;
     let worst_incomplete = windows
         .iter()
         .enumerate()
-        .filter(|(_, w)| {
-            w.sequence.len().abs_diff(500) >= distance && w.sequence.len().abs_diff(500) > 10
-        })
-        .max_by_key(|(i, w)| {
-            (
-                w.sequence.len().abs_diff(500),
-                w.hash(),
-                std::cmp::Reverse(*i),
-            )
-        })
+        .filter(|(_, w)| w.distance >= distance && w.distance > 10)
+        .max_by_key(|(i, w)| (w.distance, w.hash, std::cmp::Reverse(*i)))
         .map(|(i, _)| i);
     if let Some(i) = worst_incomplete {
-        let previous = windows[i].sequence.len().abs_diff(500);
-        if previous != distance || candidate.hash() < windows[i].hash() {
+        let previous = windows[i].distance;
+        if previous != distance || candidate.hash < windows[i].hash {
             windows[i] = candidate;
         }
     } else if distance <= 10 {
@@ -860,19 +882,33 @@ fn index_window(windows: &mut Vec<Window>, candidate: Window) {
             .iter()
             .enumerate()
             .min_by(|(a, x), (b, y)| {
-                x.score
-                    .total_cmp(&y.score)
-                    .then_with(|| y.hash().cmp(&x.hash()))
+                x.window
+                    .score
+                    .total_cmp(&y.window.score)
+                    .then_with(|| y.hash.cmp(&x.hash))
                     .then(a.cmp(b))
             })
             .map(|(i, _)| i)
             .unwrap();
-        if candidate.score > windows[worst].score
-            || (candidate.score == windows[worst].score && candidate.hash() < windows[worst].hash())
+        if candidate.window.score > windows[worst].window.score
+            || (candidate.window.score == windows[worst].window.score
+                && candidate.hash < windows[worst].hash)
         {
             windows[worst] = candidate;
         }
     }
+}
+
+fn polish_ranked_window(
+    backbone: &[u8],
+    mut ranked: Vec<RankedWindow>,
+    last: bool,
+) -> Result<(Vec<Window>, Vec<u8>)> {
+    // Stable sorting preserves stream order when both keys are identical.
+    ranked.sort_by_key(|w| (w.window.start, w.hash));
+    let donors: Vec<_> = ranked.into_iter().map(|w| w.window).collect();
+    let sequence = polish_ordered_window(backbone, &donors, last)?;
+    Ok((donors, sequence))
 }
 
 /// Two source-equivalent remapping/window passes within the native recruited
@@ -981,7 +1017,7 @@ where
             .cigar(false)
             .from_seqs(records)?;
             mapper.options_mut().chaining.min_chain_score = 500;
-            let mut windows: Vec<Vec<Vec<Window>>> = active
+            let mut windows: Vec<Vec<Vec<RankedWindow>>> = active
                 .par_iter()
                 .map(|&id| vec![Vec::new(); pieces[id].contig.sequence.len().div_ceil(500)])
                 .collect();
@@ -1015,16 +1051,29 @@ where
                     .collect::<Result<Vec<_>>>()?;
                 let mapped = batch
                     .par_iter()
-                    .map(|(read_id, sequence, quality)| -> Result<_> {
-                        // Native passes qname=nullptr, so neither read-header
-                        // hashing nor same-name diagonal filtering applies.
-                        let result = mapper.map_seq("", sequence);
-                        let collected =
-                            collect_read_mappings(result.mappings, sequence, quality, &references)?;
-                        Ok((*read_id, collected))
-                    })
+                    .map_init(
+                        MappingSession::default,
+                        |session, (read_id, sequence, quality)| -> Result<_> {
+                            // Native passes qname=nullptr, so neither read-header
+                            // hashing nor same-name diagonal filtering applies.
+                            let result = mapper.map_seq_with_session("", sequence, session);
+                            let collected = collect_read_mappings(
+                                result.mappings,
+                                sequence,
+                                quality,
+                                &references,
+                            )?;
+                            Ok((*read_id, collected))
+                        },
+                    )
                     .collect::<Result<Vec<_>>>()?;
                 stats.reads_mapped += batch.len();
+                // Bucket in the unchanged source-read/mapping order. Only
+                // different targets are independent; never reorder candidates
+                // competing for the same 99-copy panel. Buckets live for this
+                // input batch, bounding transient metadata by batch_bases.
+                let mut by_target: Vec<Vec<(usize, Window)>> =
+                    (0..active.len()).map(|_| Vec::new()).collect();
                 for (_read_id, collected) in mapped {
                     let CollectedRead {
                         intervals,
@@ -1039,11 +1088,19 @@ where
                         }
                     }
                     for (target, index, window) in candidates {
-                        if let Some(panel) = windows[target].get_mut(index) {
-                            index_window(panel, window);
-                        }
+                        by_target[target].push((index, window));
                     }
                 }
+                windows
+                    .par_iter_mut()
+                    .zip(by_target.into_par_iter())
+                    .for_each(|(target_windows, candidates)| {
+                        for (index, window) in candidates {
+                            if let Some(panel) = target_windows.get_mut(index) {
+                                index_window(panel, window);
+                            }
+                        }
+                    });
             }
             drop(mapper);
             drop(references);
@@ -1081,10 +1138,11 @@ where
                         let sequences = target_windows
                             .into_par_iter()
                             .enumerate()
-                            .map(|(index, mut donors)| {
+                            .map(|(index, ranked)| {
                                 let backbone =
                                     &original[index * 500..original.len().min((index + 1) * 500)];
-                                let sequence = polish_window(backbone, &mut donors, index == last)?;
+                                let (donors, sequence) =
+                                    polish_ranked_window(backbone, ranked, index == last)?;
                                 observer(pass, id, index, backbone, &donors, &sequence);
                                 Ok(sequence)
                             })

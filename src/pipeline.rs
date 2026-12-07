@@ -958,9 +958,14 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
     let mut used_ids = std::collections::BTreeSet::new();
     let partition_count = plan.partitions.len();
     let progress_step = partition_count.div_ceil(4).max(1);
+    let cohort_concurrency = 4
+        .min((c.threads / 4).max(1))
+        .min((c.memory_gb / 8).max(1))
+        .min(partition_count.max(1));
     info!(
-        "Processing {} read partitions: reconstruction{}",
+        "Processing {} read partitions with up to {} concurrent cohorts: reconstruction{}",
         partition_count,
+        cohort_concurrency,
         if post_assembly_polish {
             " and two-pass polishing"
         } else {
@@ -970,62 +975,108 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
     log::debug!(
         "Read stitching: metaMDBG native reconstruction; no identity cutoff; native strict/fallback overlap checks"
     );
-    for (partition_id, partition) in plan.partitions.iter().enumerate() {
-        let cohort_started = Instant::now();
-        store.with_partition_cache(&partition.read_ids, |cached| {
-            read_load_seconds += cohort_started.elapsed().as_secs_f64();
-            let started = Instant::now();
-            let mut batch = metamdbg_basespace::reconstruct_prepared_partition(
-                &prepared.contigs,
-                &plan,
-                partition_id,
-                cached,
-                &base_config,
-                &scratch,
-            )?;
-            reconstruction_seconds += started.elapsed().as_secs_f64();
-            base_stats.add_reconstruction(&batch.stats);
-            // Native usedReads is written before either polishing pass can
-            // remove a piece. Preserve the same complete selected-read pool.
-            used_ids.extend(
-                batch
-                    .pieces
-                    .iter()
-                    .flat_map(|piece| piece.read_path.iter().copied()),
-            );
-            if let Some(total) = &mut polishing {
-                let started = Instant::now();
-                let part = crate::metamdbg_polish::polish(
-                    &mut batch.pieces,
-                    cached,
-                    &batch.recruitments,
-                    &batch.partitions,
-                    &crate::metamdbg_polish::PolishConfig {
-                        memory_gb: c.memory_gb,
-                        batch_bases: c.batch_bases,
-                        nanopore: c.nanopore,
-                        min_contig_length: c.min_contig_length,
-                    },
-                    &scratch,
-                )?;
-                polish_seconds += started.elapsed().as_secs_f64();
+    struct CohortOutcome {
+        batch: metamdbg_basespace::BaseSpaceResult,
+        used_ids: Vec<usize>,
+        polishing: Option<crate::metamdbg_polish::PolishStats>,
+        reconstruction_seconds: f64,
+        polish_seconds: f64,
+        wall_seconds: f64,
+    }
+    for (wave_id, wave) in plan.partitions.chunks(cohort_concurrency).enumerate() {
+        let first_partition = wave_id * cohort_concurrency;
+        let mut read_ids: Vec<_> = wave
+            .iter()
+            .flat_map(|partition| partition.read_ids.iter().copied())
+            .collect();
+        read_ids.sort_unstable();
+        read_ids.dedup();
+        let load_started = Instant::now();
+        let outcomes = store.with_partition_cache(&read_ids, |cached| {
+            read_load_seconds += load_started.elapsed().as_secs_f64();
+            // Membership and both polishing passes remain per original cohort.
+            // Only immutable source reads are shared by concurrent cohort jobs.
+            Ok(wave
+                .par_iter()
+                .enumerate()
+                .map(|(offset, _)| -> Result<CohortOutcome> {
+                    let partition_id = first_partition + offset;
+                    let cohort_started = Instant::now();
+                    let started = Instant::now();
+                    let mut batch = metamdbg_basespace::reconstruct_prepared_partition(
+                        &prepared.contigs,
+                        &plan,
+                        partition_id,
+                        cached,
+                        &base_config,
+                        &scratch,
+                    )?;
+                    let reconstruction_seconds = started.elapsed().as_secs_f64();
+                    // Native usedReads precedes polishing, which can remove a
+                    // piece. Retain this exact selected-read pool for commit.
+                    let used_ids = batch
+                        .pieces
+                        .iter()
+                        .flat_map(|piece| piece.read_path.iter().copied())
+                        .collect();
+                    let mut polish_seconds = 0.0;
+                    let polishing = if post_assembly_polish {
+                        let started = Instant::now();
+                        let part = crate::metamdbg_polish::polish(
+                            &mut batch.pieces,
+                            cached,
+                            &batch.recruitments,
+                            &batch.partitions,
+                            &crate::metamdbg_polish::PolishConfig {
+                                memory_gb: c.memory_gb,
+                                batch_bases: c.batch_bases,
+                                nanopore: c.nanopore,
+                                min_contig_length: c.min_contig_length,
+                            },
+                            &scratch,
+                        )?;
+                        polish_seconds = started.elapsed().as_secs_f64();
+                        Some(part)
+                    } else {
+                        None
+                    };
+                    Ok(CohortOutcome {
+                        batch,
+                        used_ids,
+                        polishing,
+                        reconstruction_seconds,
+                        polish_seconds,
+                        wall_seconds: cohort_started.elapsed().as_secs_f64(),
+                    })
+                })
+                .collect::<Vec<Result<_>>>())
+        })?;
+        // Indexed collection and serial commit preserve the original cohort,
+        // target and path-piece order regardless of task completion order.
+        for (offset, outcome) in outcomes.into_iter().enumerate() {
+            let partition_id = first_partition + offset;
+            let outcome = outcome?;
+            reconstruction_seconds += outcome.reconstruction_seconds;
+            polish_seconds += outcome.polish_seconds;
+            base_stats.add_reconstruction(&outcome.batch.stats);
+            used_ids.extend(outcome.used_ids);
+            if let (Some(total), Some(part)) = (&mut polishing, outcome.polishing) {
                 total.add_partition(&part);
             }
-            all_pieces.extend(batch.pieces);
-            Ok(())
-        })?;
-        log::debug!(
-            "Read partition {}/{} completed in {:.3}s; source cohort released",
-            partition_id + 1,
-            partition_count,
-            cohort_started.elapsed().as_secs_f64()
-        );
-        if (partition_id + 1) % progress_step == 0 || partition_id + 1 == partition_count {
-            info!(
-                "Read partitions completed: {}/{}",
+            all_pieces.extend(outcome.batch.pieces);
+            log::debug!(
+                "Read partition {}/{} completed in {:.3}s; wave source cohort released",
                 partition_id + 1,
-                partition_count
+                partition_count,
+                outcome.wall_seconds
             );
+            if (partition_id + 1) % progress_step == 0 || partition_id + 1 == partition_count {
+                info!(
+                    "Read partitions completed: {}/{}",
+                    partition_id + 1,
+                    partition_count
+                );
+            }
         }
     }
     metamdbg_basespace::restore_global_piece_order(&mut all_pieces);
@@ -1054,7 +1105,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         basespace.stats.unreconstructed_contigs
     );
     log::debug!(
-        "Read-partition times: {:.3}s loading, {:.3}s reconstruction, {:.3}s polishing (within combined stage)",
+        "Read-partition times: {:.3}s wave loading, {:.3}s reconstruction and {:.3}s polishing (cohort wall-time sums may overlap; combined stage records elapsed wall time)",
         read_load_seconds,
         reconstruction_seconds,
         polish_seconds
