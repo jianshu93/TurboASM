@@ -37,7 +37,9 @@ assembles this smaller representation before reconstructing nucleotide contigs:
 
 The graph follows metaMDBG's compacted-unitig and multiplex evolution policies.
 Unitig links use compact adjacency with indexed repeat hubs and batched edge
-construction. Short successor lists remain contiguous in memory.
+construction. Compaction keeps a growing spelling in traversal orientation
+until the nonbranching path is complete and merges abundance counts in balanced
+runs. Short successor lists remain contiguous in memory.
 Windowed SIMD anchor selection differs from metaMDBG's hash-threshold sampling,
 so identical assembly output is not implied by the shared graph algorithm.
 
@@ -78,9 +80,18 @@ Both modes accept multiple plain or gzip-compressed FASTA/FASTQ files after
 `--input`. The output directory must be absent or empty. Threads default to all
 logical CPU cores through `num_cpus`; `--threads N` overrides the default.
 `--memory-gb` controls partition planning rather than imposing a process RAM
-limit. `--temp-dir` selects the parent directory for temporary data. Independent
-work shares a Rayon pool; k′ transitions and dependent graph edits remain
-ordered. Run `--help` for all options.
+limit. Automatic final-mask query admission can reuse half the measured
+headroom below the peak recorded before masking, after each complete target
+index is resident. `--mask-memory-mb N` fixes the estimated concurrent query
+budget in MiB; an oversized query runs alone. These estimates do not impose a
+hard process RAM limit. `--temp-dir` selects the parent directory for temporary
+data. Independent work shares a Rayon pool; k′ transitions and dependent graph
+edits remain ordered. Run `--help` for all options.
+
+The default nucleotide polishing kernel uses one score matrix when its
+gap-opening penalty is zero and scores fit its SIMD range, reconstructing gap
+scores during traceback with the same tie decisions.
+Nanopore minimizer-space POA retains its separate token alignment and consensus.
 
 The primary assembly is `contigs.fasta`. Alternate and duplicate sequences are
 written separately, while `all_contigs.fasta` retains all classified sequences.

@@ -84,6 +84,69 @@ pub struct GraphSnapshot {
     pub oriented_links: Vec<LinkSnapshot>,
 }
 
+/// Sorted runs local to one unobservable recompact operation. One run per
+/// power-of-two size tier bounds copying to O(log(total)) times per abundance.
+/// The final values equal successive pair merges exactly. Retained run
+/// capacities never exceed the consumed input capacities; each merge allocates
+/// only the combined lengths, preserving the two-input-plus-output payload bound.
+/// Tier headers are O(log(total)); no chain-sized descriptor index is built.
+struct AbundanceRuns {
+    tiers: Vec<Option<Vec<u32>>>,
+}
+impl AbundanceRuns {
+    fn new(values: Vec<u32>) -> Self {
+        let mut runs = Self { tiers: Vec::new() };
+        runs.push(values);
+        runs
+    }
+    fn push(&mut self, mut values: Vec<u32>) {
+        if values.is_empty() {
+            return;
+        }
+        loop {
+            let tier = values.len().ilog2() as usize;
+            if self.tiers.len() <= tier {
+                self.tiers.resize_with(tier + 1, || None);
+            }
+            let Some(previous) = self.tiers[tier].take() else {
+                self.tiers[tier] = Some(values);
+                break;
+            };
+            values = Self::merge(previous, values);
+        }
+    }
+    fn merge(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+        let mut values = Vec::with_capacity(a.len() + b.len());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] <= b[j] {
+                values.push(a[i]);
+                i += 1;
+            } else {
+                values.push(b[j]);
+                j += 1;
+            }
+        }
+        values.extend_from_slice(&a[i..]);
+        values.extend_from_slice(&b[j..]);
+        values
+    }
+    fn finish(self) -> Vec<u32> {
+        let mut values = Vec::new();
+        for run in self.tiers.into_iter().flatten() {
+            values = if values.is_empty() {
+                run
+            } else {
+                Self::merge(values, run)
+            };
+        }
+        // A sole run can retain input capacity when every other run was empty.
+        // Pairwise merging previously trimmed that capacity as well.
+        values.shrink_to_fit();
+        values
+    }
+}
+
 impl UnitigGraph {
     pub fn snapshot(&self) -> GraphSnapshot {
         let unitigs = self
@@ -148,6 +211,14 @@ impl UnitigGraph {
         id
     }
     pub fn neighbors(&self, handle: usize, direction: Direction) -> Vec<usize> {
+        self.neighbors_with_origin(handle, direction, None)
+    }
+    fn neighbors_with_origin(
+        &self,
+        handle: usize,
+        direction: Direction,
+        survivor: Option<(usize, usize, usize)>,
+    ) -> Vec<usize> {
         if self.nodes.get(handle / 2).is_none_or(Option::is_none) {
             return Vec::new();
         }
@@ -155,7 +226,7 @@ impl UnitigGraph {
             // Native UnitigGraph2 derives predecessors through RC successors,
             // including during the tip detacher's asymmetric mutation phase.
             return self
-                .neighbors(handle ^ 1, Direction::Outgoing)
+                .neighbors_with_origin(handle ^ 1, Direction::Outgoing, survivor)
                 .into_iter()
                 .map(|h| h ^ 1)
                 .collect();
@@ -171,7 +242,15 @@ impl UnitigGraph {
         // New construction-edge IDs append monotonically; packed/reset graphs
         // begin a fresh native load order with their new physical IDs.
         if out.len() > 1 {
-            out.sort_unstable_by_key(|&target| self.adjacency_origin(target));
+            out.sort_unstable_by_key(|&target| {
+                if let Some((from, first, reverse_first)) = survivor
+                    && target / 2 == from / 2
+                {
+                    if target == from { first } else { reverse_first }
+                } else {
+                    self.adjacency_origin(target)
+                }
+            });
             out.dedup();
         }
         out
@@ -365,29 +444,65 @@ impl UnitigGraph {
         self.graph.remove_unitig(id);
     }
     pub fn recompact(&mut self, handle: usize) -> bool {
-        let mut changed = false;
-        while let Some(next) = self.single_neighbor(handle, Direction::Outgoing) {
-            if next / 2 == handle / 2 || self.single_neighbor(next, Direction::Incoming).is_none() {
+        let Some(mut next) = self.compact_successor(handle) else {
+            return false;
+        };
+        // No caller can observe a partial recompact. Keep the growing spelling
+        // and member path in traversal orientation while applying the same
+        // topology edits and boundary decisions after every donor. This avoids
+        // reversing the whole survivor twice for every reverse-oriented merge.
+        let mut tokens = self.take_oriented_tokens(handle);
+        let mut members = self.take_oriented_members(handle);
+        let mut abundances = AbundanceRuns::new(std::mem::take(
+            &mut self.nodes[handle / 2].as_mut().unwrap().abundances,
+        ));
+        loop {
+            self.merge_into(handle, next, &mut tokens, &mut members, &mut abundances);
+            let Some(successor) = self.compact_successor(handle) else {
                 break;
-            }
-            self.merge(handle, next);
-            changed = true;
+            };
+            next = successor;
         }
-        changed
+        if handle % 2 == 1 {
+            tokens.reverse();
+            members.reverse();
+            for member in &mut members {
+                *member ^= 1;
+            }
+        }
+        let node = self.nodes[handle / 2].as_mut().unwrap();
+        node.tokens = tokens;
+        node.members = members;
+        node.abundances = abundances.finish();
+        true
     }
-    fn merge(&mut self, from: usize, to: usize) {
+    fn compact_successor(&self, handle: usize) -> Option<usize> {
+        let next = self.single_neighbor(handle, Direction::Outgoing)?;
+        (next / 2 != handle / 2 && self.single_neighbor(next, Direction::Incoming).is_some())
+            .then_some(next)
+    }
+    fn merge_into(
+        &mut self,
+        from: usize,
+        to: usize,
+        tokens: &mut PackedTokens,
+        members: &mut Vec<usize>,
+        abundances: &mut AbundanceRuns,
+    ) {
         let mut overlap = self.overlap(from, to).expect("existing compaction edge");
         let from_spans = self.oriented_spans(from);
         let to_spans = self.oriented_spans(to);
         let metadata_length =
             self.nb_minimizers(from / 2) + self.nb_minimizers(to / 2) - (self.k - 1);
-        // Read endpoint order before temporarily taking either member vector.
+        // The survivor payload stays local in traversal orientation until the
+        // whole chain is compacted. Supply its exact entry origins when a
+        // donor's outgoing edges refer back to that survivor (including RC).
+        let origin = Some((from, members[0], members.last().unwrap() ^ 1));
         let mut outgoing: Vec<_> = self
-            .neighbors(to, Direction::Outgoing)
+            .neighbors_with_origin(to, Direction::Outgoing, origin)
             .into_iter()
             .map(|h| (h, self.overlap(to, h).unwrap()))
             .collect();
-        let mut tokens = self.take_oriented_tokens(from);
         let next = self.take_oriented_tokens(to);
         // writeUnitigSequences/getUnitigOverlap suppresses a duplicate current-k
         // edge word instead of appending its repeated terminal minimizer.
@@ -409,23 +524,10 @@ impl UnitigGraph {
             next.view().slice(0, overlap)
         );
         tokens.extend_view(next.view().slice(overlap, next.len()));
-        let mut members = self.take_oriented_members(from);
         members.extend(self.take_oriented_members(to));
-        let a = std::mem::take(&mut self.nodes[from / 2].as_mut().unwrap().abundances);
-        let b = std::mem::take(&mut self.nodes[to / 2].as_mut().unwrap().abundances);
-        let mut abundances = Vec::with_capacity(a.len() + b.len());
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() && j < b.len() {
-            if a[i] <= b[j] {
-                abundances.push(a[i]);
-                i += 1;
-            } else {
-                abundances.push(b[j]);
-                j += 1;
-            }
-        }
-        abundances.extend_from_slice(&a[i..]);
-        abundances.extend_from_slice(&b[j..]);
+        abundances.push(std::mem::take(
+            &mut self.nodes[to / 2].as_mut().unwrap().abundances,
+        ));
         // A two-unitig circle becomes an oriented self link on the survivor.
         for (h, _) in &mut outgoing {
             if *h == (to ^ 1) {
@@ -434,15 +536,7 @@ impl UnitigGraph {
         }
         self.remove_link(from, to);
         self.remove_node(to / 2);
-        if from % 2 == 1 {
-            tokens.reverse();
-            members = members.into_iter().rev().map(|h| h ^ 1).collect();
-        }
-        let node = self.nodes[from / 2].as_mut().unwrap();
-        node.tokens = tokens;
-        node.members = members;
-        node.abundances = abundances;
-        node.edge_node = false;
+        self.nodes[from / 2].as_mut().unwrap().edge_node = false;
         self.output_reverse[from / 2] = from % 2 == 1;
         self.metadata_lengths[from / 2] = metadata_length;
         self.primitive_spans[from / 2] = if from % 2 == 0 {

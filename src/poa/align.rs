@@ -245,13 +245,14 @@ struct FastMatrix<'a> {
     data: &'a mut Vec<i32>,
     rows: Vec<FastRow>,
     cursor: usize,
+    linear: bool,
 }
 
 impl FastMatrix<'_> {
     fn allocate(&mut self, start: usize, stop: usize) -> Result<FastRow> {
         let len = stop.checked_sub(start).ok_or("invalid alignment band")?;
         let size = len
-            .checked_mul(3)
+            .checked_mul(if self.linear { 1 } else { 3 })
             .and_then(|v| v.checked_add(WIDTH * 2))
             .ok_or("alignment matrix is too large")?;
         let stop = self
@@ -268,13 +269,25 @@ impl FastMatrix<'_> {
             start,
             len,
             m_offset: self.cursor + WIDTH,
-            d_offset: self.cursor + WIDTH * 2 + len,
-            i_offset: self.cursor + WIDTH * 2 + len * 2,
+            d_offset: if self.linear {
+                0
+            } else {
+                self.cursor + WIDTH * 2 + len
+            },
+            i_offset: if self.linear {
+                0
+            } else {
+                self.cursor + WIDTH * 2 + len * 2
+            },
         };
         // Leading/trailing M padding permits shifted predecessor vector loads.
         // M and D are accumulated from all predecessors; I is overwritten by
         // the prefix scan, so it does not need an additional initialization pass.
-        self.data[self.cursor..row.d_offset + len].fill(NEG32);
+        if self.linear {
+            self.data[self.cursor..stop].fill(NEG32);
+        } else {
+            self.data[self.cursor..row.d_offset + len].fill(NEG32);
+        }
         self.cursor = stop;
         Ok(row)
     }
@@ -337,6 +350,56 @@ impl TraceMatrix for FastMatrix<'_> {
     }
     fn negative(&self) -> i64 {
         NEG32 as i64
+    }
+}
+
+/// With zero gap opening cost, M already includes both gap states. Therefore
+/// D(v,j) = max(NEG32, max_p M(p,j)+extension) and I(v,j) = M(v,j-1)+extension.
+/// Reconstruct those exact values only during traceback rather than retaining
+/// two extra matrices. The row-start/source sentinels and predecessor block
+/// gates match the affine kernel, including its finite negative-state floor.
+/// The shared traceback still decides all match/gap/support ties in old order.
+struct LinearTrace<'a, 'b> {
+    matrix: &'a FastMatrix<'b>,
+    graph: &'a Graph,
+    beg: usize,
+    extension: i32,
+}
+
+impl TraceMatrix for LinearTrace<'_, '_> {
+    fn contains_at(&self, row: usize, column: usize) -> bool {
+        self.matrix.contains_at(row, column)
+    }
+    fn m_at(&self, row: usize, column: usize) -> i64 {
+        self.matrix.m_at(row, column)
+    }
+    fn d_at(&self, row: usize, column: usize) -> i64 {
+        if row == 0 || !self.contains_at(row, column) {
+            return i64::from(NEG32);
+        }
+        let mut deletion = i64::from(NEG32);
+        let block = column / WIDTH * WIDTH;
+        for &pred in &self.graph.nodes[self.graph.rank[self.beg + row]].incoming {
+            let rank = self.graph.nodes[pred].rank;
+            if rank < self.beg || rank >= self.beg + row {
+                continue;
+            }
+            let p = rank - self.beg;
+            if self.contains_at(p, block) {
+                deletion = deletion.max(self.m_at(p, column) + i64::from(self.extension));
+            }
+        }
+        deletion
+    }
+    fn i_at(&self, row: usize, column: usize) -> i64 {
+        if !self.contains_at(row, column) || column == self.matrix.rows[row].start {
+            i64::from(NEG32)
+        } else {
+            self.m_at(row, column - 1) + i64::from(self.extension)
+        }
+    }
+    fn negative(&self) -> i64 {
+        i64::from(NEG32)
     }
 }
 
@@ -620,6 +683,28 @@ fn poa_simd_arena(
     band_b: usize,
     arena: &mut Vec<i32>,
 ) -> Result<Vec<AlignedBase>> {
+    if params.gap_open == 0 {
+        poa_simd_arena_kernel::<true>(
+            params, graph, beg_id, end_id, query, adaptive, band_b, arena,
+        )
+    } else {
+        poa_simd_arena_kernel::<false>(
+            params, graph, beg_id, end_id, query, adaptive, band_b, arena,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poa_simd_arena_kernel<const LINEAR: bool>(
+    params: &Params,
+    graph: &Graph,
+    beg_id: usize,
+    end_id: usize,
+    query: &[u8],
+    adaptive: bool,
+    band_b: usize,
+    arena: &mut Vec<i32>,
+) -> Result<Vec<AlignedBase>> {
     if beg_id >= graph.nodes.len() || end_id >= graph.nodes.len() {
         return Err("alignment anchor is not in graph".into());
     }
@@ -728,6 +813,7 @@ fn poa_simd_arena(
         data: arena,
         rows: vec![FastRow::default(); n],
         cursor: 0,
+        linear: LINEAR,
     };
     for i in 0..n {
         if head[i] == NEG || tail[i] == NEG {
@@ -764,16 +850,34 @@ fn poa_simd_arena(
                 return Err("alignment band excludes source".into());
             }
             matrix.data[row.m_offset] = params.score(unknown, unknown);
-            matrix.data[row.i_offset] = NEG32;
-            for j in 1..row.len {
-                let ins = (matrix.data[row.i_offset + j - 1] + gap_ext)
-                    .max(matrix.data[row.m_offset + j - 1] + gap_open);
-                matrix.data[row.i_offset + j] = ins;
-                matrix.data[row.m_offset + j] = matrix.data[row.m_offset + j].max(ins);
+            if LINEAR {
+                for j in 1..row.len {
+                    matrix.data[row.m_offset + j] =
+                        NEG32.max(matrix.data[row.m_offset + j - 1] + gap_ext);
+                }
+            } else {
+                matrix.data[row.i_offset] = NEG32;
+                for j in 1..row.len {
+                    let ins = (matrix.data[row.i_offset + j - 1] + gap_ext)
+                        .max(matrix.data[row.m_offset + j - 1] + gap_open);
+                    matrix.data[row.i_offset + j] = ins;
+                    matrix.data[row.m_offset + j] = matrix.data[row.m_offset + j].max(ins);
+                }
             }
             continue;
         }
         let node = &graph.nodes[graph.rank[beg + i]];
+        let base = if i == n - 1 { unknown } else { node.base };
+        let profile = &profiles[base * padded..(base + 1) * padded];
+        if LINEAR {
+            // Preserve the affine kernel's finite diagonal/deletion floors,
+            // including columns without any overlapping predecessor block.
+            for local in (0..row.len).step_by(WIDTH) {
+                let initial =
+                    (i32x8::splat(NEG32) + load8(profile, start + local)).max(i32x8::splat(NEG32));
+                store8(matrix.data, row.m_offset + local, initial);
+            }
+        }
         // The optional AVX-512 body consumes sixteen columns when both rows
         // contain them. Logical bands still round to eight; any final block
         // uses the existing AVX2/NEON kernel, with no scores outside the band.
@@ -797,13 +901,19 @@ fn poa_simd_arena(
                 let prior = body_end - previous.start;
                 let diagonal = load16(matrix.data, previous.m_offset + prior - 1);
                 let previous_m = load16(matrix.data, previous.m_offset + prior);
-                let previous_d = load16(matrix.data, previous.d_offset + prior);
-                let m = load16(matrix.data, row.m_offset + local).max(diagonal);
-                let d = load16(matrix.data, row.d_offset + local)
-                    .max(previous_d + ext16)
-                    .max(previous_m + open16);
+                let m = if LINEAR {
+                    load16(matrix.data, row.m_offset + local)
+                        .max(diagonal + load16(profile, body_end))
+                        .max(previous_m + ext16)
+                } else {
+                    let previous_d = load16(matrix.data, previous.d_offset + prior);
+                    let d = load16(matrix.data, row.d_offset + local)
+                        .max(previous_d + ext16)
+                        .max(previous_m + open16);
+                    store16(matrix.data, row.d_offset + local, d);
+                    load16(matrix.data, row.m_offset + local).max(diagonal)
+                };
                 store16(matrix.data, row.m_offset + local, m);
-                store16(matrix.data, row.d_offset + local, d);
                 body_end += WIDE_WIDTH;
             }
             for j in (body_end..overlap_stop).step_by(WIDTH) {
@@ -811,43 +921,60 @@ fn poa_simd_arena(
                 let prior = j - previous.start;
                 let diagonal = load8(matrix.data, previous.m_offset + prior - 1);
                 let previous_m = load8(matrix.data, previous.m_offset + prior);
-                let previous_d = load8(matrix.data, previous.d_offset + prior);
-                let m = load8(matrix.data, row.m_offset + local).max(diagonal);
-                let d = load8(matrix.data, row.d_offset + local)
-                    .max(previous_d + ext)
-                    .max(previous_m + open);
+                let m = if LINEAR {
+                    load8(matrix.data, row.m_offset + local)
+                        .max(diagonal + load8(profile, j))
+                        .max(previous_m + ext)
+                } else {
+                    let previous_d = load8(matrix.data, previous.d_offset + prior);
+                    let d = load8(matrix.data, row.d_offset + local)
+                        .max(previous_d + ext)
+                        .max(previous_m + open);
+                    store8(matrix.data, row.d_offset + local, d);
+                    load8(matrix.data, row.m_offset + local).max(diagonal)
+                };
                 store8(matrix.data, row.m_offset + local, m);
-                store8(matrix.data, row.d_offset + local, d);
             }
         }
-        let base = if i == n - 1 { unknown } else { node.base };
-        let profile = &profiles[base * padded..(base + 1) * padded];
         let mut carry = NEG32;
         #[allow(unused_mut)]
         let mut body_end = 0;
         #[cfg(feature = "poa-avx512")]
         while body_end + WIDE_WIDTH <= row.len {
-            let diagonal =
-                load16(matrix.data, row.m_offset + body_end) + load16(profile, start + body_end);
-            let md = diagonal.max(load16(matrix.data, row.d_offset + body_end));
+            let md = if LINEAR {
+                load16(matrix.data, row.m_offset + body_end)
+            } else {
+                let diagonal = load16(matrix.data, row.m_offset + body_end)
+                    + load16(profile, start + body_end);
+                diagonal.max(load16(matrix.data, row.d_offset + body_end))
+            };
             let next = insertion_prefix16(md, carry, gap_open, gap_ext);
             let a = next.to_array();
             let current = i32x16::new([
                 carry, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
                 a[12], a[13], a[14],
             ]);
-            store16(matrix.data, row.i_offset + body_end, current);
+            if !LINEAR {
+                store16(matrix.data, row.i_offset + body_end, current);
+            }
             store16(matrix.data, row.m_offset + body_end, md.max(current));
             carry = next.as_array()[WIDE_WIDTH - 1];
             body_end += WIDE_WIDTH;
         }
         for local in (body_end..row.len).step_by(WIDTH) {
-            let diagonal = load8(matrix.data, row.m_offset + local) + load8(profile, start + local);
-            let md = diagonal.max(load8(matrix.data, row.d_offset + local));
+            let md = if LINEAR {
+                load8(matrix.data, row.m_offset + local)
+            } else {
+                let diagonal =
+                    load8(matrix.data, row.m_offset + local) + load8(profile, start + local);
+                diagonal.max(load8(matrix.data, row.d_offset + local))
+            };
             let next = insertion_prefix(md, carry, gap_open, gap_ext);
             let a = next.to_array();
             let current = i32x8::new([carry, a[0], a[1], a[2], a[3], a[4], a[5], a[6]]);
-            store8(matrix.data, row.i_offset + local, current);
+            if !LINEAR {
+                store8(matrix.data, row.i_offset + local, current);
+            }
             store8(matrix.data, row.m_offset + local, md.max(current));
             carry = next.as_array()[WIDTH - 1];
         }
@@ -921,18 +1048,39 @@ fn poa_simd_arena(
             }
         }
     }
-    traceback(
-        params,
-        graph,
-        beg,
-        n,
-        &seq,
-        m,
-        &head,
-        &matrix,
-        i64::from(gap_open),
-        i64::from(gap_ext),
-    )
+    if LINEAR {
+        let trace = LinearTrace {
+            matrix: &matrix,
+            graph,
+            beg,
+            extension: gap_ext,
+        };
+        traceback(
+            params,
+            graph,
+            beg,
+            n,
+            &seq,
+            m,
+            &head,
+            &trace,
+            i64::from(gap_open),
+            i64::from(gap_ext),
+        )
+    } else {
+        traceback(
+            params,
+            graph,
+            beg,
+            n,
+            &seq,
+            m,
+            &head,
+            &matrix,
+            i64::from(gap_open),
+            i64::from(gap_ext),
+        )
+    }
 }
 
 fn poa_scalar_i64(
@@ -1223,6 +1371,10 @@ fn traceback<M: TraceMatrix + ?Sized>(
             node.base
         };
         let score = i64::from(params.score(base, seq[j]));
+        // Linear traceback derives these from M. Evaluate each once per step
+        // so a high-degree node does not repeatedly rescan its predecessors.
+        let deletion = row.d(j);
+        let insertion = row.ins(j);
         let choose = |state: u8, penalty: i64, previous_j: usize| -> Option<usize> {
             let mut best = None;
             let mut weight = 0;
@@ -1240,7 +1392,7 @@ fn traceback<M: TraceMatrix + ?Sized>(
                 } else {
                     rows.m_at(p, previous_j)
                 };
-                let target = if state == MATCH { row.m(j) } else { row.d(j) };
+                let target = if state == MATCH { row.m(j) } else { deletion };
                 if target == source + penalty && (best.is_none() || node.in_weights[k] > weight) {
                     best = Some(k);
                     weight = node.in_weights[k];
@@ -1262,7 +1414,7 @@ fn traceback<M: TraceMatrix + ?Sized>(
             op = ALL;
             continue;
         }
-        if op & DELETE != 0 && (op == DELETE || row.m(j) == row.d(j)) {
+        if op & DELETE != 0 && (op == DELETE || row.m(j) == deletion) {
             // Prefer opening a gap over extending it when both attain the same
             // score, then prefer the incoming edge with the greatest support.
             if let Some(k) = choose(INSERT, gap_open, j) {
@@ -1285,9 +1437,9 @@ fn traceback<M: TraceMatrix + ?Sized>(
         if op & INSERT != 0
             && j > 0
             && row.contains(j - 1)
-            && (op == INSERT || row.m(j) == row.ins(j))
+            && (op == INSERT || row.m(j) == insertion)
         {
-            if row.ins(j) == row.m(j - 1) + gap_open {
+            if insertion == row.m(j - 1) + gap_open {
                 result.push(AlignedBase {
                     node: None,
                     base: seq[j],
@@ -1302,7 +1454,7 @@ fn traceback<M: TraceMatrix + ?Sized>(
                 };
                 continue;
             }
-            if row.ins(j) == row.ins(j - 1) + gap_ext {
+            if insertion == row.ins(j - 1) + gap_ext {
                 result.push(AlignedBase {
                     node: None,
                     base: seq[j],

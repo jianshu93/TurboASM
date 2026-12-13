@@ -1470,7 +1470,7 @@ fn record_stage(stages: &mut HashMap<String, f64>, name: &str, started: Instant)
     }
 }
 
-fn current_rss_bytes() -> Option<u64> {
+pub(crate) fn current_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         // /proc/self/statm reports resident pages; do not confuse its virtual

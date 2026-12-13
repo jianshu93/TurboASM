@@ -233,22 +233,44 @@ fn mask_shared_index_bytes(target_bases: usize) -> usize {
         .saturating_add(32 * (1 << 20))
 }
 
-fn mask_budget_bytes(config: &FinalizeConfig, threads: usize, shared_index: usize) -> usize {
+fn mask_budget_bytes(
+    config: &FinalizeConfig,
+    threads: usize,
+    shared_index: usize,
+    historical_peak: u64,
+    current_rss: Option<u64>,
+) -> usize {
     if config.mask_memory_mb > 0 {
         return config.mask_memory_mb.saturating_mul(1 << 20);
     }
     let memory = config.memory_gb.saturating_mul(1 << 30);
     let stage_headroom = (memory / 16).saturating_sub(shared_index);
-    // 128 MiB at 16 GiB/eight workers; 256 MiB at 32 GiB/16 workers.
-    // The minimum and oversized-job rule deliberately allow forward progress
-    // when this heuristic headroom is exhausted; this is not a process quota.
-    (memory / 128)
+    // Preserve the existing conservative allowance if RSS is unavailable or
+    // earlier stages left no measured headroom. Its floor and oversized-job
+    // rule allow forward progress rather than imposing a process quota.
+    let baseline = (memory / 128)
         .min(threads.max(1).saturating_mul(16 * (1 << 20)))
         .min(stage_headroom)
-        .max(64 * (1 << 20))
+        .max(64 * (1 << 20));
+    // Sample after the complete panel index is resident, so measured slack
+    // already accounts for it. Spend at most half the historical slack on the
+    // TOTAL query estimate, never baseline plus slack. The fixed earlier peak
+    // must not grow with this phase's own allocations. Estimates can be exceeded
+    // by repeats or oversized jobs; this is not a hard RSS guarantee.
+    let measured = current_rss
+        .filter(|&rss| rss != 0)
+        .map(|rss| usize::try_from(historical_peak.saturating_sub(rss) / 2).unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    let recovered = measured
+        .min(memory / 8)
+        .min(threads.max(1).saturating_mul(64 * (1 << 20)));
+    baseline.max(recovered)
 }
 
 fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<MaskResult> {
+    // Freeze before building any mask panel; later panels cannot ratchet this
+    // anchor upward using a peak caused by earlier mask waves.
+    let historical_peak = crate::pipeline::peak_rss_bytes();
     let lengths: Vec<_> = contigs.iter().map(|c| c.sequence.len()).collect();
     let query_costs: Vec<_> = lengths
         .iter()
@@ -269,16 +291,6 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
             .clone()
             .fold(0usize, |sum, i| sum.saturating_add(lengths[i]));
         let shared_index = mask_shared_index_bytes(target_bases);
-        let budget = mask_budget_bytes(config, threads, shared_index);
-        let waves = ordered_job_waves(&query_costs, budget, threads);
-        log::debug!(
-            "Native DNA mask panel {}/{}: {} MiB shared index estimate, {} MiB query budget, {} ordered waves",
-            part + 1,
-            ranges.len(),
-            shared_index / (1 << 20),
-            budget / (1 << 20),
-            waves.len()
-        );
         let mut mapper = Aligner::builder(Preset::Asm20)
             .cigar(true)
             .from_borrowed_seqs(&references)?;
@@ -298,6 +310,33 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
                 | AlignFlags::NO_DUAL
                 | AlignFlags::NO_LJOIN,
         );
+        let current_rss = crate::pipeline::current_rss_bytes();
+        let budget = mask_budget_bytes(config, threads, shared_index, historical_peak, current_rss);
+        let waves = ordered_job_waves(&query_costs, budget, threads);
+        if log::log_enabled!(log::Level::Debug) {
+            let max_jobs = waves.iter().map(|wave| wave.len()).max().unwrap_or(0);
+            let max_estimate = waves
+                .iter()
+                .map(|wave| {
+                    query_costs[wave.clone()]
+                        .iter()
+                        .fold(0usize, |sum, &cost| sum.saturating_add(cost))
+                })
+                .max()
+                .unwrap_or(0);
+            log::debug!(
+                "Native DNA mask panel {}/{}: {} MiB shared index estimate, {} MiB query budget; frozen peak {} MiB, post-index RSS {:?} MiB; {} ordered waves, at most {} jobs / {} MiB estimated",
+                part + 1,
+                ranges.len(),
+                shared_index / (1 << 20),
+                budget / (1 << 20),
+                historical_peak / (1 << 20),
+                current_rss.map(|rss| rss / (1 << 20)),
+                waves.len(),
+                max_jobs,
+                max_estimate / (1 << 20)
+            );
+        }
         for wave in waves {
             let first_query = wave.start;
             let mapped: Vec<Vec<_>> = contigs[wave]
