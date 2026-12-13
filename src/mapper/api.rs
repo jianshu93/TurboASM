@@ -394,6 +394,17 @@ impl AlignerBuilder {
         Ok(self.finish(opt, Index::build(seqs, w, k, hpc, self.index_max_occ)))
     }
 
+    /// Build an index directly from immutable target DNA. Packing/sketching uses
+    /// the same ordered parallel batches as `from_seqs`, without cloning the
+    /// complete ASCII reference alongside its packed representation.
+    pub fn from_borrowed_seqs(self, seqs: &[(&str, &[u8])]) -> io::Result<Aligner> {
+        let (opt, k, w, hpc) = self.resolve()?;
+        Ok(self.finish(
+            opt,
+            Index::build_borrowed(seqs, w, k, hpc, self.index_max_occ),
+        ))
+    }
+
     /// Load a pre-built index file (rammap `RMMI`, minimap2 `.mmi`, or legacy
     /// format; detected from the file's magic).
     pub fn from_index(self, path: &str) -> io::Result<Aligner> {
@@ -644,7 +655,13 @@ impl Aligner {
     ///
     /// Single-end only; ignored by [`Aligner::map_pair_with`].
     pub fn map_seq_with(&self, name: &str, seq: &[u8], opts: MapOpts) -> MapResult {
-        self.map_seq_with_opts_and_session(name, seq, opts, &mut MappingSession::new())
+        self.map_seq_in_session(
+            name,
+            seq,
+            opts,
+            &mut MappingSession::new(),
+            pipeline::FrontendScratch::ReleaseAfterMapping,
+        )
     }
 
     /// Align a single-end read while reusing a worker-local mapping session.
@@ -665,8 +682,19 @@ impl Aligner {
         opts: MapOpts,
         session: &mut MappingSession,
     ) -> MapResult {
+        self.map_seq_in_session(name, seq, opts, session, pipeline::FrontendScratch::Reuse)
+    }
+
+    fn map_seq_in_session(
+        &self,
+        name: &str,
+        seq: &[u8],
+        opts: MapOpts,
+        session: &mut MappingSession,
+        scratch: pipeline::FrontendScratch,
+    ) -> MapResult {
         let out = self.resolve_out_cfg(&opts);
-        let mut pq = pipeline::process_query(
+        let mut pq = pipeline::process_query_with_scratch_policy(
             &self.options,
             &self.index,
             name,
@@ -675,6 +703,7 @@ impl Aligner {
             &mut session.mapping,
             self.junc_db.as_ref(),
             &out,
+            scratch,
         );
         if let Some(jdb) = self
             .jump_db

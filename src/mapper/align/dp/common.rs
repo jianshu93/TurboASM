@@ -438,29 +438,29 @@ pub struct DpResult {
 // Memory Management
 // ============================================================================
 
-// Thread-local cache for DP matrix memory. Avoids repeated mmap/munmap
-// syscalls for large allocations (~17MB per CIGAR alignment call).
-// Keeps the high-water-mark allocation alive per thread.
-//
-// Safety: DP calls are sequential per thread (never nested), so the cache
-// is taken on AlignedMemory::new() and returned on Drop. Only one AlignedMemory
-// is alive per thread at any time.
-pub(super) use std::cell::Cell;
+// A cached allocation owns its pointer. The owning TLS value also frees the
+// final retained buffer when a worker exits, including unwind and library use.
+use super::dp_cache_cap_bytes;
+use std::cell::Cell;
 
-thread_local! {
-    pub(super) static DP_MEM_CACHE: Cell<Option<(*mut u8, std::alloc::Layout)>> = const { Cell::new(None) };
+struct CachedAllocation {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+impl Drop for CachedAllocation {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
 }
 
-// The per-thread DP scratch cache retains each thread's high-water-mark buffer.
-// The splice DP is unbanded, so a single large gap-fill segment needs
-// `O((qlen+tlen)·min(qlen,tlen))` bytes — hundreds of MB for the rare read with a
-// big unaligned gap. Without a cap, that one-off high-water mark is pinned per
-// worker thread for the rest of the run; at high thread counts the sum dominates
-// peak RSS (the genome-mode regression vs minimap2, whose `km`/`cap_kalloc` arena
-// is bounded the same way). The cap (see `super::dp_cache_cap_bytes` /
-// `super::set_dp_cache_cap_mb`) frees buffers larger than the bound on drop; the
-// common case (almost all buffers well under the cap) stays cached and churn-free.
-use super::dp_cache_cap_bytes;
+thread_local! {
+    static DP_MEM_CACHE: Cell<Option<CachedAllocation>> = const { Cell::new(None) };
+}
+
+pub(super) fn release_current_thread_scratch() {
+    // try_with also makes release safe from a later TLS destructor.
+    let _ = DP_MEM_CACHE.try_with(|cache| drop(cache.take()));
+}
 
 pub(super) struct AlignedMemory {
     ptr: *mut u8,
@@ -469,37 +469,27 @@ pub(super) struct AlignedMemory {
 
 impl AlignedMemory {
     pub(super) fn new(size: usize, align: usize) -> Self {
-        unsafe {
-            // Try to reuse the cached allocation
-            let (ptr, layout) = DP_MEM_CACHE.with(|cache| {
-                if let Some((cached_ptr, cached_layout)) = cache.take() {
-                    if cached_layout.size() >= size && cached_layout.align() >= align {
-                        // Reuse without zeroing — DP algorithms initialize
-                        // their own boundary conditions before reading.
-                        return (cached_ptr, cached_layout);
-                    }
-                    // Cached allocation too small — free it and allocate larger
-                    std::alloc::dealloc(cached_ptr, cached_layout);
-                }
-                // Allocate fresh
-                let layout =
-                    std::alloc::Layout::from_size_align(size, align).unwrap_or_else(|_| {
-                        panic!(
-                            "DP: invalid alignment layout (size={}, align={})",
-                            size, align
-                        )
-                    });
-                let ptr = std::alloc::alloc_zeroed(layout);
-                assert!(
-                    !ptr.is_null(),
-                    "DP: failed to allocate {} bytes (aligned to {})",
-                    size,
-                    align
-                );
-                (ptr, layout)
-            });
-            Self { ptr, layout }
+        let cached = DP_MEM_CACHE.try_with(Cell::take).ok().flatten();
+        if let Some(cached) = cached {
+            if cached.layout.size() >= size && cached.layout.align() >= align {
+                let memory = Self {
+                    ptr: cached.ptr,
+                    layout: cached.layout,
+                };
+                // Ownership moves from TLS to this active matrix lease.
+                std::mem::forget(cached);
+                return memory;
+            }
+            drop(cached);
         }
+        let layout = std::alloc::Layout::from_size_align(size.max(1), align).unwrap_or_else(|_| {
+            panic!("DP: invalid alignment layout (size={size}, align={align})")
+        });
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Self { ptr, layout }
     }
 
     pub(super) fn as_ptr(&self) -> *mut u8 {
@@ -509,30 +499,33 @@ impl AlignedMemory {
 
 impl Drop for AlignedMemory {
     fn drop(&mut self) {
+        let mut allocation = Some(CachedAllocation {
+            ptr: self.ptr,
+            layout: self.layout,
+        });
+        self.ptr = std::ptr::null_mut();
         let cap = dp_cache_cap_bytes();
         if cap != 0 && self.layout.size() > cap {
-            // Oversized one-off buffer (rare large gap-fill): free it back to the
-            // OS rather than pinning it per-thread for the rest of the run. This
-            // bounds the cached high-water mark, the cap_kalloc analog.
-            unsafe {
-                std::alloc::dealloc(self.ptr, self.layout);
-            }
-            self.ptr = std::ptr::null_mut();
-            return;
+            return; // the local owner frees an oversized active matrix
         }
-        // Return to cache instead of deallocating. Keep the larger allocation
-        // if the cache already has one (high-water-mark strategy). If the cache
-        // already holds a (cap-bounded) buffer, free this one to avoid leaking
-        // the displaced allocation.
-        DP_MEM_CACHE.with(|cache| {
-            if let Some((old_ptr, old_layout)) = cache.replace(Some((self.ptr, self.layout))) {
-                unsafe {
-                    std::alloc::dealloc(old_ptr, old_layout);
+        // A nested call can have returned another buffer while this matrix was
+        // active. Retain the larger eligible buffer and free the displaced one.
+        // If TLS teardown has already begun, keep local ownership and free it.
+        let _ = DP_MEM_CACHE.try_with(|cache| {
+            let candidate = allocation.take().unwrap();
+            match cache
+                .take()
+                .filter(|previous| cap == 0 || previous.layout.size() <= cap)
+            {
+                Some(previous) if previous.layout.size() >= candidate.layout.size() => {
+                    cache.set(Some(previous));
+                }
+                previous => {
+                    drop(previous);
+                    cache.set(Some(candidate));
                 }
             }
         });
-        // Null out to prevent use-after-free if Drop is somehow called twice
-        self.ptr = std::ptr::null_mut();
     }
 }
 

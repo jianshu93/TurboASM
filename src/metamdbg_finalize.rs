@@ -26,6 +26,10 @@ pub struct UsedRead {
 #[derive(Clone, Debug)]
 pub struct FinalizeConfig {
     pub memory_gb: usize,
+    /// Estimated concurrent final-mask query memory in MiB; zero selects automatically.
+    pub mask_memory_mb: usize,
+    /// Estimated concurrent circular-overlap memory in MiB; zero selects automatically.
+    pub circular_memory_mb: usize,
     pub min_contig_length: usize,
     pub nanopore: bool,
     pub batch_bases: usize,
@@ -215,18 +219,69 @@ struct MaskResult {
     partitions: usize,
 }
 
+/// Heuristic query working memory for seed records, anchors, chain compaction,
+/// retained mappings and traceback. Repetitive queries can exceed the estimate.
+fn mask_query_bytes(length: usize) -> usize {
+    length.saturating_mul(64).saturating_add(16 * (1 << 20))
+}
+
+/// The complete target index is shared by all queries in a panel. Account for
+/// it once, separately from the per-query admission estimates.
+fn mask_shared_index_bytes(target_bases: usize) -> usize {
+    target_bases
+        .saturating_mul(8)
+        .saturating_add(32 * (1 << 20))
+}
+
+fn mask_budget_bytes(config: &FinalizeConfig, threads: usize, shared_index: usize) -> usize {
+    if config.mask_memory_mb > 0 {
+        return config.mask_memory_mb.saturating_mul(1 << 20);
+    }
+    let memory = config.memory_gb.saturating_mul(1 << 30);
+    let stage_headroom = (memory / 16).saturating_sub(shared_index);
+    // 128 MiB at 16 GiB/eight workers; 256 MiB at 32 GiB/16 workers.
+    // The minimum and oversized-job rule deliberately allow forward progress
+    // when this heuristic headroom is exhausted; this is not a process quota.
+    (memory / 128)
+        .min(threads.max(1).saturating_mul(16 * (1 << 20)))
+        .min(stage_headroom)
+        .max(64 * (1 << 20))
+}
+
 fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<MaskResult> {
     let lengths: Vec<_> = contigs.iter().map(|c| c.sequence.len()).collect();
+    let query_costs: Vec<_> = lengths
+        .iter()
+        .map(|&length| mask_query_bytes(length))
+        .collect();
+    let threads = rayon::current_num_threads().max(1);
     let ranges = panel_ranges(contigs, native_index_bases(config.memory_gb, 0.2));
     let mut intervals = Vec::new();
     for (part, range) in ranges.iter().enumerate() {
         log::debug!("Native DNA mask panel {} of {}", part + 1, ranges.len());
-        let mut mapper = Aligner::builder(Preset::Asm20).cigar(true).from_seqs(
-            range
-                .clone()
-                .map(|i| (format!("ctg{i}"), contigs[i].sequence.clone()))
-                .collect(),
-        )?;
+        let names: Vec<_> = range.clone().map(|i| format!("ctg{i}")).collect();
+        let references: Vec<_> = range
+            .clone()
+            .zip(&names)
+            .map(|(i, name)| (name.as_str(), contigs[i].sequence.as_slice()))
+            .collect();
+        let target_bases = range
+            .clone()
+            .fold(0usize, |sum, i| sum.saturating_add(lengths[i]));
+        let shared_index = mask_shared_index_bytes(target_bases);
+        let budget = mask_budget_bytes(config, threads, shared_index);
+        let waves = ordered_job_waves(&query_costs, budget, threads);
+        log::debug!(
+            "Native DNA mask panel {}/{}: {} MiB shared index estimate, {} MiB query budget, {} ordered waves",
+            part + 1,
+            ranges.len(),
+            shared_index / (1 << 20),
+            budget / (1 << 20),
+            waves.len()
+        );
+        let mut mapper = Aligner::builder(Preset::Asm20)
+            .cigar(true)
+            .from_borrowed_seqs(&references)?;
         let o = mapper.options_mut();
         // ContigDerep sets this after index calibration. The polishing and
         // used-read trimming mappers intentionally retain their calibrated
@@ -243,42 +298,46 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
                 | AlignFlags::NO_DUAL
                 | AlignFlags::NO_LJOIN,
         );
-        let mapped: Vec<Vec<_>> = contigs
-            .par_iter()
-            .enumerate()
-            .map(|(query, c)| {
-                // ContigDerep passes qname=NULL: empty query name preserves
-                // hash0 and does not activate name-based NO_DUAL filtering.
-                mapper
-                    .map_seq("", &c.sequence)
-                    .mappings
-                    .into_iter()
-                    .filter_map(|m| {
-                        let target = range.start + m.target_id;
-                        if m.block_len == 0
-                            || target == query
-                            || c.sequence.len().min(contigs[target].sequence.len()) > 60000
-                        {
-                            return None;
-                        }
-                        let identity = (m.matches as f64 / m.block_len as f64) as f32;
-                        if identity < 0.9_f32 {
-                            return None;
-                        }
-                        Some(MaskAlignment {
-                            query,
-                            target,
-                            query_start: m.query_start,
-                            query_end: m.query_end,
-                            target_start: m.target_start,
-                            target_end: m.target_end,
-                            identity,
+        for wave in waves {
+            let first_query = wave.start;
+            let mapped: Vec<Vec<_>> = contigs[wave]
+                .par_iter()
+                .enumerate()
+                .map(|(local_query, c)| {
+                    let query = first_query + local_query;
+                    // ContigDerep passes qname=NULL: empty query name preserves
+                    // hash0 and does not activate name-based NO_DUAL filtering.
+                    mapper
+                        .map_seq("", &c.sequence)
+                        .mappings
+                        .into_iter()
+                        .filter_map(|m| {
+                            let target = range.start + m.target_id;
+                            if m.block_len == 0
+                                || target == query
+                                || c.sequence.len().min(contigs[target].sequence.len()) > 60000
+                            {
+                                return None;
+                            }
+                            let identity = (m.matches as f64 / m.block_len as f64) as f32;
+                            if identity < 0.9_f32 {
+                                return None;
+                            }
+                            Some(MaskAlignment {
+                                query,
+                                target,
+                                query_start: m.query_start,
+                                query_end: m.query_end,
+                                target_start: m.target_start,
+                                target_end: m.target_end,
+                                identity,
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .collect();
-        intervals.extend(mapped.into_iter().flatten());
+                        .collect()
+                })
+                .collect();
+            intervals.extend(mapped.into_iter().flatten());
+        }
     }
     Ok(MaskResult {
         bounds: mask_intervals(&lengths, &intervals),
@@ -383,7 +442,7 @@ fn best_support(mapper: &Aligner, sequence: &[u8], offset: usize) -> Option<Read
 }
 
 fn support_panel_mapper(
-    sequences: Vec<(String, Vec<u8>)>,
+    sequences: &[(&str, &[u8])],
     nanopore: bool,
     native_mid_occ: &mut Option<usize>,
 ) -> Result<Aligner> {
@@ -396,7 +455,7 @@ fn support_panel_mapper(
     if let Some(mid_occ) = *native_mid_occ {
         builder = builder.mid_occ(mid_occ);
     }
-    let mut mapper = builder.from_seqs(sequences)?;
+    let mut mapper = builder.from_borrowed_seqs(sequences)?;
     // ContigTrimmer keeps one mm_mapopt_t outside its index-reader loop.
     // mm_mapopt_update calibrates only while mid_occ is unset, so later
     // native panels inherit the first panel's positive cutoff.
@@ -423,14 +482,13 @@ fn used_read_support(
             part + 1,
             ranges.len()
         );
-        let mapper = support_panel_mapper(
-            range
-                .clone()
-                .map(|i| (format!("ctg{i}"), contigs[i].sequence.clone()))
-                .collect(),
-            config.nanopore,
-            &mut native_mid_occ,
-        )?;
+        let names: Vec<_> = range.clone().map(|i| format!("ctg{i}")).collect();
+        let references: Vec<_> = range
+            .clone()
+            .zip(&names)
+            .map(|(i, name)| (name.as_str(), contigs[i].sequence.as_slice()))
+            .collect();
+        let mapper = support_panel_mapper(&references, config.nanopore, &mut native_mid_occ)?;
         let mut begin = 0;
         while begin < used_reads.len() {
             let mut batch = Vec::new();
@@ -478,7 +536,7 @@ pub fn circular_self_overlap(sequence: &[u8], nanopore: bool) -> Result<usize> {
     };
     let mut mapper = Aligner::builder(preset)
         .cigar(true)
-        .from_seqs(vec![("target".into(), sequence.to_vec())])?;
+        .from_borrowed_seqs(&[("target", sequence)])?;
     mapper.options_mut().flags.insert(
         AlignFlags::ALL_CHAINS | AlignFlags::NO_DIAG | AlignFlags::NO_DUAL | AlignFlags::NO_LJOIN,
     );
@@ -493,6 +551,78 @@ pub fn circular_self_overlap(sequence: &[u8], nanopore: bool) -> Result<usize> {
         }
     }
     Ok(maximum)
+}
+
+/// Heuristic working memory for the additional whole-circle index, query seeds,
+/// chaining buffers and affine-gap traceback. The input DNA is already resident.
+/// Repeats and alignment shape can exceed this estimate; oversized jobs are
+/// admitted alone without shortening an alignment or changing mapper options.
+fn circular_job_bytes(length: usize, circular: bool) -> usize {
+    if circular {
+        length.saturating_mul(128).saturating_add(32 * (1 << 20))
+    } else {
+        0
+    }
+}
+
+fn circular_budget_bytes(config: &FinalizeConfig, threads: usize) -> usize {
+    if config.circular_memory_mb > 0 {
+        return config.circular_memory_mb.saturating_mul(1 << 20);
+    }
+    // Leave headroom for resident contigs, the packed source index and other
+    // allocator storage. At 16 GiB / eight workers this admits 512 MiB of jobs.
+    let memory_share = config.memory_gb.saturating_mul(1 << 30) / 32;
+    memory_share
+        .min(threads.max(1).saturating_mul(64 * (1 << 20)))
+        .max(64 * (1 << 20))
+}
+
+/// Preserve input order while bounding the summed job estimates and the number
+/// of in-flight jobs. A job larger than the budget runs alone. Waves avoid a
+/// blocking semaphore inside nested Rayon index construction or bucket sorting.
+fn ordered_job_waves(
+    costs: &[usize],
+    byte_budget: usize,
+    max_jobs: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let budget = byte_budget.max(1);
+    let max_jobs = max_jobs.max(1);
+    let mut waves = Vec::new();
+    let mut begin = 0;
+    while begin < costs.len() {
+        let mut end = begin;
+        let mut used = 0usize;
+        while end < costs.len() && end - begin < max_jobs {
+            let cost = costs[end];
+            if end > begin && cost > budget.saturating_sub(used) {
+                break;
+            }
+            used = used.saturating_add(cost);
+            end += 1;
+            if cost > budget {
+                break;
+            }
+        }
+        waves.push(begin..end);
+        begin = end;
+    }
+    waves
+}
+
+fn release_idle_mapper_scratch() {
+    // Completed mapping stages/waves own no active leases. Releasing idle TLS
+    // on every worker changes storage lifetimes, never the configured cache cap.
+    rayon::broadcast(|_| crate::mapper::align::dp::release_current_thread_scratch());
+}
+
+fn retain_sequence_interval(sequence: &mut Vec<u8>, start: usize, end: usize) {
+    if start > 0 {
+        sequence.copy_within(start..end, 0);
+    }
+    sequence.truncate(end - start);
+    if sequence.capacity() > sequence.len().saturating_mul(2) {
+        sequence.shrink_to_fit();
+    }
 }
 
 fn finalize_impl(
@@ -511,6 +641,24 @@ fn finalize_impl_with_circular_paths(
     load: impl Fn(UsedRead) -> Result<Vec<u8>>,
     circular_paths: Option<(&ReadStore, &CircularPathConfig<'_>)>,
 ) -> Result<FinalizeResult> {
+    finalize_owned_impl(
+        contigs.to_vec(),
+        used_reads,
+        config,
+        load,
+        circular_paths,
+        &std::env::temp_dir(),
+    )
+}
+
+fn finalize_owned_impl(
+    contigs: Vec<ContigRecord>,
+    used_reads: &[UsedRead],
+    config: &FinalizeConfig,
+    load: impl Fn(UsedRead) -> Result<Vec<u8>>,
+    circular_paths: Option<(&ReadStore, &CircularPathConfig<'_>)>,
+    temporary_directory: &std::path::Path,
+) -> Result<FinalizeResult> {
     ensure!(
         config.memory_gb > 0 && config.batch_bases > 0,
         "native finalization needs positive memory and read batch budgets"
@@ -528,7 +676,11 @@ fn finalize_impl_with_circular_paths(
         }
     }
     let used: Vec<_> = unique.into_values().collect();
-    let mask = native_masks(contigs, config)?;
+    release_idle_mapper_scratch();
+    let mask = native_masks(&contigs, config)?;
+    release_idle_mapper_scratch();
+    let mut original_dna = crate::sequence_spool::SequenceSpool::new(temporary_directory)?;
+    let mut originals = Vec::with_capacity(contigs.len());
     let masks = &mask.bounds;
     let mut decisions = Vec::with_capacity(contigs.len());
     let mut masked = Vec::new();
@@ -538,7 +690,17 @@ fn finalize_impl_with_circular_paths(
         mask_index_partitions: mask.partitions,
         ..Default::default()
     };
-    for (i, (c, &(start, end))) in contigs.iter().zip(masks).enumerate() {
+    for (i, (mut c, &(start, end))) in contigs.into_iter().zip(masks).enumerate() {
+        let span = original_dna.push(&c.sequence)?;
+        originals.push((
+            ContigRecord {
+                id: c.id.clone(),
+                sequence: Vec::new(),
+                coverage: c.coverage,
+                circular: c.circular,
+            },
+            span,
+        ));
         let kept = start <= end && end - start >= config.min_contig_length;
         decisions.push(FinalizeDecision {
             id: c.id.clone(),
@@ -570,148 +732,172 @@ fn finalize_impl_with_circular_paths(
             stats.mask_trimmed_contigs += 1;
             stats.mask_removed_bases += c.sequence.len() - (end - start);
         }
-        let mut next = c.clone();
+        let original_length = c.sequence.len();
+        retain_sequence_interval(&mut c.sequence, start, end);
+        let mut next = c;
         // Native ContigDerep preserves the input header even when it retains
         // only an interval. Guarded legacy callers use a separate policy.
         if !native_policy {
-            next.circular &= start == 0 && end == c.sequence.len();
+            next.circular &= start == 0 && end == original_length;
         }
-        next.sequence = c.sequence[start..end].to_vec();
         masked.push(next);
         original_ids.push(i);
     }
     let (support, parts) = used_read_support(&masked, &used, config, &load)?;
+    release_idle_mapper_scratch();
     stats.used_read_index_partitions = parts;
-    let trimmed: Vec<Result<Option<TrimmedContig>>> = masked
-        .into_par_iter()
-        .enumerate()
-        .map(|(i, mut c)| {
-            let Some((mut start, mut end)) = support[i] else {
-                return Ok(None);
-            };
-            ensure!(
-                start <= end && end <= c.sequence.len(),
-                "invalid final used-read coordinates for {}",
-                c.id
-            );
-            if start < 50 {
-                start = 0;
-            }
-            if c.sequence.len() - end < 50 {
-                end = c.sequence.len();
-            }
-            if start >= end || end - start < config.min_contig_length {
-                return Ok(None);
-            }
-            let terminal = c.sequence.len() - (end - start);
-            // Native ContigTrimmer also preserves the original circle label
-            // after terminal cropping, then applies its mapper self-overlap.
-            if !native_policy {
-                c.circular &= terminal == 0;
-            }
-            c.sequence = c.sequence[start..end].to_vec();
-            use circular_closure::ClosureEvidence;
-            let mut graph_overlap = 0;
-            let mut legacy_vetoed = false;
-            let mut inconclusive = false;
-            let overlap = if native_policy {
-                let overlap = if c.circular {
-                    circular_self_overlap(&c.sequence, config.nanopore)?
-                } else {
-                    0
-                };
-                c.sequence.truncate(c.sequence.len() - overlap);
-                overlap
-            } else {
-                match graph_closure_evidence(&c, circular_paths) {
-                    ClosureEvidence::Exact { span, overlap } => {
-                        // The selected complete walk is stronger than a generic
-                        // mapper self-hit. In particular, never collapse full C
-                        // to a primitive period of a nonprimitive graph cycle.
-                        graph_overlap = overlap;
-                        c.sequence.truncate(span);
-                        overlap
-                    }
-                    ClosureEvidence::Unresolved => {
-                        inconclusive = true;
-                        0
-                    }
-                    evidence => {
-                        let mut native = if c.circular {
-                            circular_self_overlap(&c.sequence, config.nanopore)?
-                        } else {
-                            0
-                        };
-                        if let ClosureEvidence::SpanOnly { span } = &evidence
-                            && c.sequence.len() - native < *span
-                        {
-                            native = 0;
-                            legacy_vetoed = true;
-                        }
-                        let witnessed_spans = match &evidence {
-                            ClosureEvidence::SpanVariation { spans } => Some(spans.as_slice()),
-                            _ => None,
-                        };
-                        if native > 0 {
-                            match graph_legacy_survivor_guard(
-                                &c,
-                                native,
-                                circular_paths,
-                                witnessed_spans,
-                            ) {
-                                Some(circular_closure::LegacyGuard::Veto) => {
-                                    native = 0;
-                                    legacy_vetoed = true;
-                                }
-                                Some(circular_closure::LegacyGuard::Unresolved) => {
-                                    native = 0;
-                                    legacy_vetoed = true;
-                                    inconclusive = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if native == 0 && witnessed_spans.is_some() {
-                            inconclusive = true;
-                        }
-                        c.sequence.truncate(c.sequence.len() - native);
-                        if native > 0 {
-                            match graph_closure_evidence(&c, circular_paths) {
-                                ClosureEvidence::Exact { span, overlap } => {
-                                    graph_overlap = overlap;
-                                    c.sequence.truncate(span);
-                                }
-                                ClosureEvidence::Unresolved
-                                | ClosureEvidence::SpanVariation { .. } => {
-                                    // A partial/ambiguous certificate cannot
-                                    // legitimize an already-applied legacy cut.
-                                    c.sequence = contigs[original_ids[i]].sequence.clone();
-                                    native = 0;
-                                    legacy_vetoed = true;
-                                    inconclusive = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                        native + graph_overlap
-                    }
-                }
-            };
-            if c.sequence.len() < config.min_contig_length {
-                return Ok(None);
-            }
-            Ok(Some(TrimmedContig {
-                index: i,
-                contig: c,
-                start,
-                terminal,
-                overlap,
-                graph_overlap,
-                legacy_vetoed,
-                inconclusive,
-            }))
-        })
+    let costs: Vec<_> = masked
+        .iter()
+        .map(|c| circular_job_bytes(c.sequence.len(), c.circular))
         .collect();
+    let threads = rayon::current_num_threads().max(1);
+    let budget = circular_budget_bytes(config, threads);
+    let waves = ordered_job_waves(&costs, budget, threads);
+    log::debug!(
+        "Circular overlap scheduling: {} circles, {} MiB estimated job budget, {} ordered waves",
+        costs.iter().filter(|&&bytes| bytes > 0).count(),
+        budget / (1 << 20),
+        waves.len()
+    );
+    let mut trimmed: Vec<Result<Option<TrimmedContig>>> = Vec::with_capacity(masked.len());
+    let mut pending = masked.into_iter().enumerate();
+    for wave in waves {
+        let batch: Vec<_> = pending.by_ref().take(wave.len()).collect();
+        let outcomes: Vec<Result<Option<TrimmedContig>>> = batch
+            .into_par_iter()
+            .map(|(i, mut c)| {
+                let Some((mut start, mut end)) = support[i] else {
+                    return Ok(None);
+                };
+                ensure!(
+                    start <= end && end <= c.sequence.len(),
+                    "invalid final used-read coordinates for {}",
+                    c.id
+                );
+                if start < 50 {
+                    start = 0;
+                }
+                if c.sequence.len() - end < 50 {
+                    end = c.sequence.len();
+                }
+                if start >= end || end - start < config.min_contig_length {
+                    return Ok(None);
+                }
+                let terminal = c.sequence.len() - (end - start);
+                // Native ContigTrimmer also preserves the original circle label
+                // after terminal cropping, then applies its mapper self-overlap.
+                if !native_policy {
+                    c.circular &= terminal == 0;
+                }
+                retain_sequence_interval(&mut c.sequence, start, end);
+                use circular_closure::ClosureEvidence;
+                let mut graph_overlap = 0;
+                let mut legacy_vetoed = false;
+                let mut inconclusive = false;
+                let overlap = if native_policy {
+                    let overlap = if c.circular {
+                        circular_self_overlap(&c.sequence, config.nanopore)?
+                    } else {
+                        0
+                    };
+                    c.sequence.truncate(c.sequence.len() - overlap);
+                    overlap
+                } else {
+                    match graph_closure_evidence(&c, circular_paths) {
+                        ClosureEvidence::Exact { span, overlap } => {
+                            // The selected complete walk is stronger than a generic
+                            // mapper self-hit. In particular, never collapse full C
+                            // to a primitive period of a nonprimitive graph cycle.
+                            graph_overlap = overlap;
+                            c.sequence.truncate(span);
+                            overlap
+                        }
+                        ClosureEvidence::Unresolved => {
+                            inconclusive = true;
+                            0
+                        }
+                        evidence => {
+                            let mut native = if c.circular {
+                                circular_self_overlap(&c.sequence, config.nanopore)?
+                            } else {
+                                0
+                            };
+                            if let ClosureEvidence::SpanOnly { span } = &evidence
+                                && c.sequence.len() - native < *span
+                            {
+                                native = 0;
+                                legacy_vetoed = true;
+                            }
+                            let witnessed_spans = match &evidence {
+                                ClosureEvidence::SpanVariation { spans } => Some(spans.as_slice()),
+                                _ => None,
+                            };
+                            if native > 0 {
+                                match graph_legacy_survivor_guard(
+                                    &c,
+                                    native,
+                                    circular_paths,
+                                    witnessed_spans,
+                                ) {
+                                    Some(circular_closure::LegacyGuard::Veto) => {
+                                        native = 0;
+                                        legacy_vetoed = true;
+                                    }
+                                    Some(circular_closure::LegacyGuard::Unresolved) => {
+                                        native = 0;
+                                        legacy_vetoed = true;
+                                        inconclusive = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if native == 0 && witnessed_spans.is_some() {
+                                inconclusive = true;
+                            }
+                            c.sequence.truncate(c.sequence.len() - native);
+                            if native > 0 {
+                                match graph_closure_evidence(&c, circular_paths) {
+                                    ClosureEvidence::Exact { span, overlap } => {
+                                        graph_overlap = overlap;
+                                        c.sequence.truncate(span);
+                                    }
+                                    ClosureEvidence::Unresolved
+                                    | ClosureEvidence::SpanVariation { .. } => {
+                                        // A partial/ambiguous certificate cannot
+                                        // legitimize an already-applied legacy cut.
+                                        c.sequence =
+                                            original_dna.read(originals[original_ids[i]].1)?;
+                                        native = 0;
+                                        legacy_vetoed = true;
+                                        inconclusive = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            native + graph_overlap
+                        }
+                    }
+                };
+                if c.sequence.len() < config.min_contig_length {
+                    return Ok(None);
+                }
+                Ok(Some(TrimmedContig {
+                    index: i,
+                    contig: c,
+                    start,
+                    terminal,
+                    overlap,
+                    graph_overlap,
+                    legacy_vetoed,
+                    inconclusive,
+                }))
+            })
+            .collect();
+        trimmed.extend(outcomes);
+        if costs[wave].iter().any(|&bytes| bytes > 0) {
+            release_idle_mapper_scratch();
+        }
+    }
     let mut final_contigs = Vec::new();
     for item in trimmed {
         if let Some(item) = item? {
@@ -754,21 +940,27 @@ fn finalize_impl_with_circular_paths(
         }
     }
     let mut removed = Vec::new();
-    for (c, d) in contigs.iter().zip(&decisions) {
+    for ((mut c, span), d) in originals.into_iter().zip(&decisions) {
         if !d.kept {
-            removed.push(c.clone());
+            c.sequence = original_dna.read(span)?;
+            removed.push(c);
             continue;
         }
+        if d.final_start == 0 && d.final_end == span.bases {
+            continue;
+        }
+        let sequence = original_dna.read(span)?;
         for (label, start, end) in [
             ("left", 0, d.final_start),
-            ("right", d.final_end, c.sequence.len()),
+            ("right", d.final_end, span.bases),
         ] {
             if start < end {
-                let mut r = c.clone();
-                r.id = format!("{}.removed_{label}_{start}_{end}", c.id);
-                r.sequence = c.sequence[start..end].to_vec();
-                r.circular = false;
-                removed.push(r);
+                removed.push(ContigRecord {
+                    id: format!("{}.removed_{label}_{start}_{end}", c.id),
+                    sequence: sequence[start..end].to_vec(),
+                    coverage: c.coverage,
+                    circular: false,
+                });
             }
         }
     }
@@ -780,6 +972,27 @@ fn finalize_impl_with_circular_paths(
         decisions,
         stats,
     })
+}
+
+/// Consume native assembly DNA; spool originals only for removed-interval output.
+pub(crate) fn finalize_owned(
+    contigs: Vec<ContigRecord>,
+    used_reads: &[UsedRead],
+    store: &ReadStore,
+    config: &FinalizeConfig,
+    temporary_directory: &std::path::Path,
+) -> Result<FinalizeResult> {
+    let load = |read: UsedRead| {
+        let (_, sequence) = store
+            .get(read.read_id)
+            .with_context(|| format!("loading final used read {}", read.read_id))?;
+        Ok(if read.reverse {
+            reverse_complement(&sequence)
+        } else {
+            sequence
+        })
+    };
+    finalize_owned_impl(contigs, used_reads, config, load, None, temporary_directory)
 }
 
 pub fn finalize(

@@ -831,6 +831,100 @@ impl Index {
         idx
     }
 
+    /// Borrowed counterpart of `build`: preserve target IDs, chunk sketch order
+    /// and occurrence calibration while avoiding a complete ASCII duplicate.
+    pub fn build_borrowed(
+        seqs: &[(&str, &[u8])],
+        w: usize,
+        k: usize,
+        is_hpc: bool,
+        max_occ: usize,
+    ) -> Self {
+        let mut idx = Index {
+            kmer_size: k,
+            window_size: w,
+            homopolymer_compressed: is_hpc,
+            index: 0,
+            seqs: Vec::with_capacity(seqs.len()),
+            backend: LookupBackend::BucketHash(super::index_bucket::BucketHashLookup::empty()),
+            packed_seqs: Vec::new(),
+            name_rank: Default::default(),
+        };
+        let mut offset = 0usize;
+        for &(name, sequence) in seqs {
+            idx.seqs.push(TargetSequence {
+                name: name.to_owned(),
+                len: sequence.len(),
+                offset: offset as u64,
+                is_alt: false,
+            });
+            offset += sequence.len();
+        }
+        let bucket_bits = 10u32.min((2 * k) as u32);
+        let n_buckets = 1usize << bucket_bits;
+        let mask = (n_buckets - 1) as u64;
+        let mut packed = vec![0u32; offset.div_ceil(8)];
+        let mut buckets: Vec<Vec<(u64, u64)>> = vec![Vec::new(); n_buckets];
+        const CHUNK_SIZE: usize = 32;
+        for (chunk_id, inputs) in seqs.chunks(CHUNK_SIZE).enumerate() {
+            let rid_offset = chunk_id * CHUNK_SIZE;
+            // Existing owned construction uppercases HPC references. Only a
+            // lower-case input needs temporary DNA, bounded to this chunk.
+            let chunk: Vec<std::borrow::Cow<'_, [u8]>> = inputs
+                .iter()
+                .map(|&(_, sequence)| {
+                    if is_hpc && sequence.iter().any(u8::is_ascii_lowercase) {
+                        std::borrow::Cow::Owned(sequence.to_ascii_uppercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(sequence)
+                    }
+                })
+                .collect();
+            for (i, sequence) in chunk.iter().enumerate() {
+                let goff = idx.seqs[rid_offset + i].offset as usize;
+                for (j, &b) in sequence.iter().enumerate() {
+                    let gpos = goff + j;
+                    packed[gpos >> 3] |= NT4_TABLE[b as usize] << (((gpos & 7) << 2) as u32);
+                }
+            }
+            let chunk_minis: Vec<Vec<Minimizer>> = chunk
+                .par_iter()
+                .enumerate()
+                .map(|(i, sequence)| {
+                    let mut minis = Vec::new();
+                    sketch_sequence(
+                        sequence,
+                        sequence.len(),
+                        w,
+                        k,
+                        rid_offset + i,
+                        is_hpc,
+                        &mut minis,
+                    );
+                    minis
+                })
+                .collect();
+            for minis in chunk_minis {
+                for m in minis {
+                    let hash = m.x >> 8;
+                    buckets[(hash & mask) as usize].push((hash, m.y));
+                }
+            }
+        }
+        idx.packed_seqs = packed;
+        buckets.par_iter_mut().for_each(|b| {
+            if !b.is_empty() {
+                b.sort_unstable();
+            }
+        });
+        idx.backend = LookupBackend::BucketHash(super::index_bucket::BucketHashLookup::build(
+            bucket_bits,
+            &mut buckets,
+            max_occ,
+        ));
+        idx
+    }
+
     pub fn get(&self, hash: u64) -> Option<&[u64]> {
         self.backend.get(hash)
     }

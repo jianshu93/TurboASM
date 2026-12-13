@@ -3,24 +3,28 @@
 //!
 //! Reference: metaMDBG 62951a74ca03d044ba520d118b9de4f65eba85fd.
 use anyhow::{Context, Result, ensure};
-use petgraph::{Directed, Direction, Graph, graph::NodeIndex, visit::EdgeRef};
+use petgraph::Direction;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
 use crate::graph::{
-    Kminmer, Mdbg, PartitionFiles, canonical, load_array_key_partition_with_token_bytes,
-    load_key_partition_with_token_bytes, token_hash,
+    PartitionFiles, canonical, load_array_key_partition_with_token_bytes,
+    load_key_partition_with_token_bytes, load_narrow_array_key_partition, token_hash,
 };
+use crate::metamdbg_adjacency::CompactAdjacency;
+use crate::metamdbg_keys::{KeyRef, KeyTable, PackedTokens};
 use crate::store::{GraphSketchSource, TokenRead};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unitig {
     /// Linear spelling, including its closing k-1 overlap for a circular unitig.
-    pub tokens: Vec<u64>,
+    pub tokens: PackedTokens,
     /// Sorted, one abundance per constituent graph position.
     pub abundances: Vec<u32>,
     /// Oriented pre-filter unitig handles, retained through recompaction.
@@ -43,12 +47,12 @@ impl Unitig {
 
 /// Stable physical unitig IDs and two oriented vertices per physical unitig.
 /// Removing a unitig never renumbers another ID. Every link has its RC mate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnitigGraph {
     pub k: usize,
     pub spacing: f64,
     pub nodes: Vec<Option<Unitig>>,
-    graph: Graph<usize, usize, Directed>,
+    graph: CompactAdjacency,
     primitive_spans: Vec<(usize, usize)>,
     metadata_lengths: Vec<usize>,
     /// Native _isReversed for the most recent merge traversal. Physical token
@@ -89,7 +93,7 @@ impl UnitigGraph {
                 let node = self.nodes[id].as_ref().unwrap();
                 UnitigSnapshot {
                     id,
-                    tokens: node.tokens.clone(),
+                    tokens: node.tokens.to_vec(),
                     abundances: node.abundances.clone(),
                     abundance: node.abundance(),
                     circular: self.is_circular(id),
@@ -100,12 +104,8 @@ impl UnitigGraph {
             .collect();
         let mut oriented_links: Vec<_> = self
             .graph
-            .edge_references()
-            .map(|edge| LinkSnapshot {
-                from: edge.source().index(),
-                to: edge.target().index(),
-                overlap: *edge.weight(),
-            })
+            .edges()
+            .map(|(from, to, overlap)| LinkSnapshot { from, to, overlap })
             .collect();
         oriented_links.sort_unstable_by_key(|edge| (edge.from, edge.to));
         GraphSnapshot {
@@ -119,7 +119,7 @@ impl UnitigGraph {
             k,
             spacing,
             nodes: Vec::new(),
-            graph: Graph::new(),
+            graph: CompactAdjacency::new(),
             primitive_spans: Vec::new(),
             metadata_lengths: Vec::new(),
             output_reverse: Vec::new(),
@@ -143,8 +143,8 @@ impl UnitigGraph {
         self.metadata_lengths.push(node.tokens.len());
         self.output_reverse.push(false);
         self.nodes.push(Some(node));
-        assert_eq!(self.graph.add_node(2 * id).index(), 2 * id);
-        assert_eq!(self.graph.add_node(2 * id + 1).index(), 2 * id + 1);
+        assert_eq!(self.graph.add_handle(), 2 * id);
+        assert_eq!(self.graph.add_handle(), 2 * id + 1);
         id
     }
     pub fn neighbors(&self, handle: usize, direction: Direction) -> Vec<usize> {
@@ -162,8 +162,7 @@ impl UnitigGraph {
         }
         let mut out: Vec<_> = self
             .graph
-            .neighbors_directed(NodeIndex::new(handle), direction)
-            .map(|i| i.index())
+            .outgoing(handle)
             .filter(|i| self.nodes[*i / 2].is_some())
             .collect();
         // Native load sorts arcs once. Subsequent mergeNode replacements keep
@@ -179,15 +178,15 @@ impl UnitigGraph {
     }
     /// Topology-only queries avoid allocating/sorting a neighbor Vec. Incoming
     /// queries use reverse-complement successors even during asymmetric tip
-    /// detachment, exactly like neighbors(). update_edge keeps arcs unique.
+    /// detachment, exactly like neighbors(). Compact adjacency keeps arcs unique.
     pub(crate) fn neighbor_count(&self, handle: usize, direction: Direction) -> usize {
         if self.nodes.get(handle / 2).is_none_or(Option::is_none) {
             return 0;
         }
         let handle = handle ^ usize::from(direction == Direction::Incoming);
         self.graph
-            .neighbors_directed(NodeIndex::new(handle), Direction::Outgoing)
-            .filter(|n| self.nodes[n.index() / 2].is_some())
+            .outgoing(handle)
+            .filter(|&n| self.nodes[n / 2].is_some())
             .count()
     }
     pub(crate) fn has_neighbors(&self, handle: usize, direction: Direction) -> bool {
@@ -196,8 +195,8 @@ impl UnitigGraph {
         }
         let handle = handle ^ usize::from(direction == Direction::Incoming);
         self.graph
-            .neighbors_directed(NodeIndex::new(handle), Direction::Outgoing)
-            .any(|n| self.nodes[n.index() / 2].is_some())
+            .outgoing(handle)
+            .any(|n| self.nodes[n / 2].is_some())
     }
     pub(crate) fn single_neighbor(&self, handle: usize, direction: Direction) -> Option<usize> {
         if self.nodes.get(handle / 2).is_none_or(Option::is_none) {
@@ -206,8 +205,7 @@ impl UnitigGraph {
         let reverse = usize::from(direction == Direction::Incoming);
         let mut neighbors = self
             .graph
-            .neighbors_directed(NodeIndex::new(handle ^ reverse), Direction::Outgoing)
-            .map(|n| n.index())
+            .outgoing(handle ^ reverse)
             .filter(|n| self.nodes[*n / 2].is_some());
         let first = neighbors.next()?;
         neighbors.next().is_none().then_some(first ^ reverse)
@@ -220,10 +218,7 @@ impl UnitigGraph {
         }
         let reverse = usize::from(direction == Direction::Incoming);
         self.graph
-            .find_edge(
-                NodeIndex::new(handle ^ reverse),
-                NodeIndex::new(target ^ reverse),
-            )
+            .overlap(handle ^ reverse, target ^ reverse)
             .is_some()
     }
     pub(crate) fn all_neighbors(
@@ -237,8 +232,7 @@ impl UnitigGraph {
         }
         let reverse = usize::from(direction == Direction::Incoming);
         self.graph
-            .neighbors_directed(NodeIndex::new(handle ^ reverse), Direction::Outgoing)
-            .map(|n| n.index())
+            .outgoing(handle ^ reverse)
             .filter(|n| self.nodes[*n / 2].is_some())
             .all(|n| predicate(n ^ reverse))
     }
@@ -251,11 +245,18 @@ impl UnitigGraph {
         }
     }
     pub fn oriented_tokens(&self, handle: usize) -> Vec<u64> {
-        let tokens = &self.nodes[handle / 2].as_ref().expect("live unitig").tokens;
+        self.oriented_token_view(handle).to_vec()
+    }
+    pub fn oriented_token_view(&self, handle: usize) -> KeyRef<'_> {
+        let tokens = self.nodes[handle / 2]
+            .as_ref()
+            .expect("live unitig")
+            .tokens
+            .view();
         if handle % 2 == 0 {
-            tokens.clone()
+            tokens
         } else {
-            tokens.iter().rev().copied().collect()
+            tokens.reversed()
         }
     }
     /// Native dumpUnitigs does not normalize the last merge traversal back to
@@ -275,13 +276,13 @@ impl UnitigGraph {
     }
     fn oriented_value(&self, handle: usize, position: usize) -> u64 {
         let tokens = &self.nodes[handle / 2].as_ref().expect("live unitig").tokens;
-        tokens[if handle % 2 == 0 {
+        tokens.token(if handle % 2 == 0 {
             position
         } else {
             tokens.len() - 1 - position
-        }]
+        })
     }
-    fn take_oriented_tokens(&mut self, handle: usize) -> Vec<u64> {
+    fn take_oriented_tokens(&mut self, handle: usize) -> PackedTokens {
         let mut tokens = std::mem::take(&mut self.nodes[handle / 2].as_mut().unwrap().tokens);
         if handle % 2 == 1 {
             tokens.reverse();
@@ -324,26 +325,24 @@ impl UnitigGraph {
         }
     }
     pub fn overlap(&self, from: usize, to: usize) -> Option<usize> {
-        self.graph
-            .find_edge(NodeIndex::new(from), NodeIndex::new(to))
-            .map(|e| self.graph[e])
-    }
-    fn add_directed(&mut self, from: usize, to: usize, overlap: usize) {
-        self.graph
-            .update_edge(NodeIndex::new(from), NodeIndex::new(to), overlap);
+        self.graph.overlap(from, to)
     }
     pub fn add_link(&mut self, from: usize, to: usize, overlap: usize) {
         assert!(self.nodes[from / 2].is_some() && self.nodes[to / 2].is_some());
-        self.add_directed(from, to, overlap);
-        self.add_directed(to ^ 1, from ^ 1, overlap);
+        self.graph.set_pair(from, to, overlap);
+    }
+    /// Bulk graph construction appends compact arcs and deduplicates once.
+    /// Call finish_links before querying the graph or applying graph edits.
+    pub(crate) fn append_link(&mut self, from: usize, to: usize, overlap: usize) {
+        assert!(self.nodes[from / 2].is_some() && self.nodes[to / 2].is_some());
+        self.graph.append_arc(from, to, overlap);
+        self.graph.append_arc(to ^ 1, from ^ 1, overlap);
+    }
+    pub(crate) fn finish_links(&mut self) {
+        self.graph.finish_build();
     }
     fn remove_directed(&mut self, from: usize, to: usize) {
-        while let Some(edge) = self
-            .graph
-            .find_edge(NodeIndex::new(from), NodeIndex::new(to))
-        {
-            self.graph.remove_edge(edge);
-        }
+        self.graph.remove_arc(from, to);
     }
     /// One directed arc, for the native tip detacher's temporary asymmetric
     /// mutation order. Complete graph stages restore reverse-complement links.
@@ -351,14 +350,7 @@ impl UnitigGraph {
         self.remove_directed(from, to);
     }
     pub(crate) fn clear_outgoing(&mut self, handle: usize) {
-        while let Some(edge) = self
-            .graph
-            .edges_directed(NodeIndex::new(handle), Direction::Outgoing)
-            .next()
-            .map(|edge| edge.id())
-        {
-            self.graph.remove_edge(edge);
-        }
+        self.graph.clear_outgoing(handle);
     }
     pub fn remove_link(&mut self, from: usize, to: usize) {
         self.remove_directed(from, to);
@@ -370,18 +362,7 @@ impl UnitigGraph {
         }
         self.metadata_lengths[id] = 0;
         self.primitive_spans[id] = (0, 0);
-        for h in [2 * id, 2 * id + 1] {
-            for direction in [Direction::Incoming, Direction::Outgoing] {
-                while let Some(edge) = self
-                    .graph
-                    .edges_directed(NodeIndex::new(h), direction)
-                    .next()
-                    .map(|e| e.id())
-                {
-                    self.graph.remove_edge(edge);
-                }
-            }
-        }
+        self.graph.remove_unitig(id);
     }
     pub fn recompact(&mut self, handle: usize) -> bool {
         let mut changed = false;
@@ -415,13 +396,19 @@ impl UnitigGraph {
             && to_spans.0 == boundary_length
             && tokens.len() >= boundary_length
             && next.len() >= boundary_length
-            && tokens[tokens.len() - boundary_length..] == next[..boundary_length]
+            && tokens
+                .view()
+                .slice(tokens.len() - boundary_length, tokens.len())
+                == next.view().slice(0, boundary_length)
         {
             overlap = boundary_length;
         }
         assert!(overlap <= tokens.len() && overlap <= next.len());
-        assert_eq!(&tokens[tokens.len() - overlap..], &next[..overlap]);
-        tokens.extend_from_slice(&next[overlap..]);
+        assert_eq!(
+            tokens.view().slice(tokens.len() - overlap, tokens.len()),
+            next.view().slice(0, overlap)
+        );
+        tokens.extend_view(next.view().slice(overlap, next.len()));
         let mut members = self.take_oriented_members(from);
         members.extend(self.take_oriented_members(to));
         let a = std::mem::take(&mut self.nodes[from / 2].as_mut().unwrap().abundances);
@@ -499,31 +486,28 @@ impl UnitigGraph {
                 remap[id] = packed.add_node(node);
             }
         }
-        for edge in self.graph.edge_references() {
-            let from = edge.source().index();
-            let to = edge.target().index();
+        for (from, to, overlap) in self.graph.edges() {
             if remap[from / 2] != usize::MAX && remap[to / 2] != usize::MAX {
-                packed.add_directed(
+                packed.graph.append_arc(
                     2 * remap[from / 2] + from % 2,
                     2 * remap[to / 2] + to % 2,
-                    *edge.weight(),
+                    overlap,
                 );
             }
         }
+        packed.finish_links();
         packed
     }
     pub fn edge_count(&self) -> usize {
-        let self_rc = self
-            .graph
-            .edge_references()
-            .filter(|edge| edge.source().index() == (edge.target().index() ^ 1))
-            .count();
-        (self.graph.edge_count() + self_rc) / 2
+        let (mut oriented, mut self_rc) = (0, 0);
+        for (from, to, _) in self.graph.edges() {
+            oriented += 1;
+            self_rc += usize::from(from == (to ^ 1));
+        }
+        (oriented + self_rc) / 2
     }
     pub fn validate(&self) -> Result<()> {
-        for edge in self.graph.edge_references() {
-            let (from, to, overlap) =
-                (edge.source().index(), edge.target().index(), *edge.weight());
+        for (from, to, overlap) in self.graph.edges() {
             ensure!(
                 self.nodes[from / 2].is_some() && self.nodes[to / 2].is_some(),
                 "edge reaches removed unitig"
@@ -568,6 +552,40 @@ pub struct MetaContig {
     pub source_k: usize,
 }
 
+/// Internal carry/output state stays narrow; public exports retain Vec<u64>
+/// and their established JSON/binary formats.
+#[derive(Clone, Debug)]
+struct StoredContig {
+    tokens: PackedTokens,
+    coverage: f64,
+    circular: bool,
+    extend_left: bool,
+    extend_right: bool,
+    source_k: usize,
+}
+impl StoredContig {
+    fn export(&self) -> MetaContig {
+        MetaContig {
+            tokens: self.tokens.to_vec(),
+            coverage: self.coverage,
+            circular: self.circular,
+            extend_left: self.extend_left,
+            extend_right: self.extend_right,
+            source_k: self.source_k,
+        }
+    }
+    fn into_export(self) -> MetaContig {
+        MetaContig {
+            tokens: self.tokens.into_vec(),
+            coverage: self.coverage,
+            circular: self.circular,
+            extend_left: self.extend_left,
+            extend_right: self.extend_right,
+            source_k: self.source_k,
+        }
+    }
+}
+
 /// Oriented adjacency between exported minimizer-space contigs. Coordinates
 /// refer to `finish()` order, including the archived short components.
 pub type ContigLink = (usize, char, usize, char);
@@ -606,14 +624,29 @@ fn record_graph_phase(
     phases.insert(name.to_owned(), seconds);
 }
 
+fn spill_graph_state<T: Serialize>(value: &T, scratch: &Path) -> Result<File> {
+    let mut file = tempfile::tempfile_in(scratch)?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        bincode::serialize_into(&mut writer, value).context("spool raw graph state")?;
+        writer.flush()?;
+    }
+    Ok(file)
+}
+
+fn restore_graph_state<T: serde::de::DeserializeOwned>(mut file: File) -> Result<T> {
+    file.seek(SeekFrom::Start(0))?;
+    bincode::deserialize_from(BufReader::new(file)).context("restore raw graph state")
+}
+
 pub struct MetaMdbg {
     config: MetaConfig,
     current_k: Option<usize>,
     base: Option<UnitigGraph>,
-    prior: HashMap<Vec<u64>, u32>,
-    selected: Vec<MetaContig>,
+    prior: KeyTable,
+    selected: Vec<StoredContig>,
     selected_links: Vec<ContigLink>,
-    carry_spelled: Vec<Vec<u64>>,
+    carry_spelled: Vec<PackedTokens>,
     archived: Vec<MetaContig>,
 }
 
@@ -630,11 +663,12 @@ impl MetaMdbg {
             config.minimizer_spacing.is_finite() && config.minimizer_spacing > 0.0,
             "invalid minimizer spacing"
         );
+        let prior = KeyTable::new(config.first_k.saturating_sub(1), 4);
         Ok(Self {
             config,
             current_k: None,
             base: None,
-            prior: HashMap::new(),
+            prior,
             selected: Vec::new(),
             selected_links: Vec::new(),
             carry_spelled: Vec::new(),
@@ -644,7 +678,7 @@ impl MetaMdbg {
     pub fn raw_graph(&self) -> Option<&UnitigGraph> {
         self.base.as_ref()
     }
-    pub fn refined_key_abundances(&self) -> &HashMap<Vec<u64>, u32> {
+    pub fn refined_key_abundances(&self) -> &KeyTable {
         &self.prior
     }
     pub fn archives(&self) -> &[MetaContig] {
@@ -652,7 +686,7 @@ impl MetaMdbg {
     }
     pub fn finish(&self) -> Vec<MetaContig> {
         let mut result = self.archived.clone();
-        result.extend(self.selected.clone());
+        result.extend(self.selected.iter().map(StoredContig::export));
         result
     }
 
@@ -667,6 +701,28 @@ impl MetaMdbg {
             .map(|&(a, ao, b, bo)| (a + offset, ao, b + offset, bo))
             .collect();
         (self.finish(), links)
+    }
+
+    /// Consume the finished engine, moving contig spellings out instead of
+    /// duplicating them while raw graph and key storage are still resident.
+    pub fn into_contigs_with_links(self) -> (Vec<MetaContig>, Vec<ContigLink>) {
+        let Self {
+            archived: mut contigs,
+            selected,
+            selected_links,
+            base,
+            prior,
+            carry_spelled,
+            ..
+        } = self;
+        drop((base, prior, carry_spelled));
+        let offset = contigs.len();
+        let links = selected_links
+            .into_iter()
+            .map(|(a, ao, b, bo)| (a + offset, ao, b + offset, bo))
+            .collect();
+        contigs.extend(selected.into_iter().map(StoredContig::into_export));
+        (contigs, links)
     }
 
     /// One exact integer-k pass. The previous unfiltered compacted topology is
@@ -687,7 +743,20 @@ impl MetaMdbg {
         source: &impl GraphSketchSource,
         k: usize,
         scratch: &Path,
-        mut observer: impl FnMut(&str, &UnitigGraph, &HashMap<Vec<u64>, u32>) -> Result<()>,
+        observer: impl FnMut(&str, &UnitigGraph, &KeyTable) -> Result<()>,
+    ) -> Result<MetaPass> {
+        self.advance_observed_with_exports(source, k, scratch, true, observer)
+    }
+
+    /// Run a pass while exporting path copies only when the caller needs them.
+    /// Scientific graph state/statistics are independent of this output copy.
+    pub fn advance_observed_with_exports(
+        &mut self,
+        source: &impl GraphSketchSource,
+        k: usize,
+        scratch: &Path,
+        export_contigs: bool,
+        mut observer: impl FnMut(&str, &UnitigGraph, &KeyTable) -> Result<()>,
     ) -> Result<MetaPass> {
         ensure!(
             k == self
@@ -702,10 +771,21 @@ impl MetaMdbg {
         let mut phase_seconds = std::collections::BTreeMap::new();
         if k > 8 {
             for (contig, spelled) in self.selected.iter().zip(&self.carry_spelled) {
-                if spelled.len() < k && inherited_abundance(spelled, k - 1, &self.prior) > 1 {
-                    self.archived.push(contig.clone());
+                if spelled.len() < k
+                    && inherited_abundance_view(spelled.view(), k - 1, &self.prior) > 1
+                {
+                    self.archived.push(contig.export());
                 }
             }
+        }
+        // Only the independently spelled carry paths feed key discovery.
+        // Selected output records/links are obsolete after archival above.
+        self.selected = Vec::new();
+        self.selected_links = Vec::new();
+        if k <= self.config.first_k + 1 {
+            // The second initial pass rebuilds from keys, not old topology.
+            // Later multiplex passes still need self.base and consume it below.
+            self.base = None;
         }
         log::debug!(
             "k'={k}: preparing graph keys with {} disk partitions for the first two passes and {} workers",
@@ -714,12 +794,17 @@ impl MetaMdbg {
         );
         let mut support =
             self.collect_keys_profiled(source, k, temporary.path(), &mut phase_seconds)?;
+        // Key discovery is the last consumer of the previous refined table
+        // and carry spellings. Release them before constructing/cleaning the
+        // next graph, as native does.
+        self.prior = KeyTable::new(k, support.token_bytes());
+        self.carry_spelled = Vec::new();
         let started = Instant::now();
         let mut rescued_nodes = 0;
         if self.current_k.is_none() && self.config.min_abundance <= 1 {
             // Rescue only singleton contexts in a low-depth read that also has
             // at least one solid context. Repeated occurrences are NOT deduped.
-            let mut rescued = HashSet::new();
+            let solid_keys = support.len();
             source.for_each_graph_batch(self.config.batch_bytes, |batch| {
                 let batches: Vec<_> = batch
                     .par_iter()
@@ -760,13 +845,16 @@ impl MetaMdbg {
                         }
                     })
                     .collect();
+                // A rescued key has abundance one, exactly the value used
+                // for an absent key above. Inserting after each immutable
+                // batch therefore preserves every median/rescue decision
+                // while avoiding a second sample-sized owned-key set.
                 for keys in batches {
-                    rescued.extend(keys);
+                    support.extend(keys.into_iter().map(|key| (key, 1)));
                 }
                 Ok(())
             })?;
-            rescued_nodes = rescued.len();
-            support.extend(rescued.into_iter().map(|key| (key, 1)));
+            rescued_nodes = support.len() - solid_keys;
         }
         record_graph_phase(k, "singleton_rescue", started, &mut phase_seconds);
         let key_count = support.len();
@@ -785,13 +873,31 @@ impl MetaMdbg {
             next_unitig_graph(previous, k, &support)?
         };
         graph.reset_members();
+        // Share contiguous raw-unitig spellings between overlapping exact keys.
+        // Unrepresented keys retain a packed fallback spelling.
+        let rebound = Instant::now();
+        support.rebind_views(
+            graph
+                .nodes
+                .iter()
+                .filter_map(|node| node.as_ref().map(|node| node.tokens.view())),
+        );
+        record_graph_phase(k, "compact_key_spellings", rebound, &mut phase_seconds);
         observer("raw_unitigs", &graph, &support)?;
         let raw_unitigs = graph.alive_ids().len();
         let raw_edges = graph.edge_count();
         record_graph_phase(k, "raw_graph_total", started, &mut phase_seconds);
+        // Cleaning needs neither the exact support lookup nor a second copy of
+        // the raw graph. Save both, then consume the only resident topology.
+        // Serde preserves stable IDs, member/edge order and zero abundances.
         let started = Instant::now();
-        let simplified = crate::metamdbg_simplify::progressive_select_in(
-            &graph,
+        let raw_backup = spill_graph_state(&graph, temporary.path())?;
+        let support_backup = spill_graph_state(&support, temporary.path())?;
+        drop(support);
+        record_graph_phase(k, "raw_state_spill", started, &mut phase_seconds);
+        let started = Instant::now();
+        let simplified = crate::metamdbg_simplify::progressive_select_owned_in(
+            graph,
             &crate::metamdbg_simplify::SimplifyConfig {
                 max_tip_bp: self.config.max_tip_bp,
                 max_bubble_bp: self.config.max_bubble_bp,
@@ -799,6 +905,10 @@ impl MetaMdbg {
             scratch,
         )?;
         record_graph_phase(k, "progressive_cleaning", started, &mut phase_seconds);
+        let started = Instant::now();
+        let graph: UnitigGraph = restore_graph_state(raw_backup)?;
+        let mut support: KeyTable = restore_graph_state(support_backup)?;
+        record_graph_phase(k, "raw_state_restore", started, &mut phase_seconds);
         let started = Instant::now();
         let mut selected = Vec::with_capacity(simplified.selected.len());
         let mut carry_spelled = Vec::with_capacity(simplified.selected.len());
@@ -825,13 +935,14 @@ impl MetaMdbg {
                 }
             }
         }
+        drop(starts);
         // Start from the actual previous-key table; omitted bubble members do
         // not silently acquire a new tombstone. Native loadRefinedAbundances
         // overwrites only members represented in selected unitigs.
         // loadRefinedAbundances skips abundance-one records before applying
         // selected unitig refinements to the previous-key lookup.
         support.retain(|_, abundance| *abundance != 1);
-        for unitig in &simplified.selected {
+        for unitig in simplified.selected {
             let mut abundance = unitig.abundance.ceil() as u32;
             let circular_increment = usize::from(unitig.circular && unitig.nb_minimizers > k);
             if (unitig.nb_minimizers + circular_increment).saturating_sub(k - 1) > k {
@@ -842,28 +953,28 @@ impl MetaMdbg {
                     .as_ref()
                     .expect("selected base unitig");
                 for key in base.tokens.windows(k) {
-                    let key = canonical(key).0;
+                    let key = key.canonicalized();
                     if abundance == 1 {
-                        if let Some(value) = support.get_mut(&key) {
+                        if let Some(value) = support.get_mut_view(key) {
                             *value = 0;
                         }
                     } else {
-                        support.insert(key, abundance);
+                        support.insert_view(key, abundance);
                     }
                 }
             }
             let mut spelled = unitig.tokens.clone();
             if unitig.circular && spelled.len() > k {
-                spelled.push(spelled[k - 1]);
+                spelled.push(spelled.token(k - 1));
             }
             carry_spelled.push(spelled);
-            let mut tokens = unitig.tokens.clone();
+            let mut tokens = unitig.tokens;
             if unitig.circular {
                 tokens.truncate(tokens.len().saturating_sub(k - 1));
             }
             let first = *unitig.members.first().expect("selected member");
             let last = *unitig.members.last().unwrap();
-            selected.push(MetaContig {
+            selected.push(StoredContig {
                 tokens,
                 coverage: unitig.abundance,
                 circular: unitig.circular,
@@ -873,6 +984,13 @@ impl MetaMdbg {
             });
         }
         observer("refined_abundances", &graph, &support)?;
+        support.compact_entries();
+        log::debug!(
+            "k'={k}: exact packed key table: {} keys, {} spelling-payload bytes, {}-byte tokens",
+            support.len(),
+            support.spelling_bytes(),
+            support.token_bytes()
+        );
         self.prior = support;
         self.base = Some(graph);
         self.current_k = Some(k);
@@ -882,7 +1000,11 @@ impl MetaMdbg {
         record_graph_phase(k, "export_and_refine", started, &mut phase_seconds);
         Ok(MetaPass {
             k,
-            contigs: self.selected.clone(),
+            contigs: if export_contigs {
+                self.selected.iter().map(StoredContig::export).collect()
+            } else {
+                Vec::new()
+            },
             stats: MetaGraphStats {
                 k,
                 admitted_kminmers: key_count,
@@ -905,7 +1027,7 @@ impl MetaMdbg {
         k: usize,
         directory: &Path,
         phases: &mut std::collections::BTreeMap<String, f64>,
-    ) -> Result<HashMap<Vec<u64>, u32>> {
+    ) -> Result<KeyTable> {
         let plan = graph_key_batch_plan(self.config.batch_bytes, k, rayon::current_num_threads());
         log::debug!(
             "k'={k} graph key work plan: {} workers, {}-byte scratch target, {}-byte decoded budget, {}-byte effective key estimate; read/carry chunks target four tasks per worker, capped at 128/32 records",
@@ -938,14 +1060,13 @@ impl MetaMdbg {
         if !first {
             for contig in &self.carry_spelled {
                 for window in contig.windows(k) {
-                    if !inherited_allowed(window, k - 1, &self.prior) {
+                    if !inherited_allowed_view(window, k - 1, &self.prior) {
                         continue;
                     }
-                    let key = canonical_word(window);
+                    let key = window.canonicalized();
                     files.write(
-                        (token_hash(key.iter().copied(), k) % self.config.partitions as u64)
-                            as usize,
-                        key.as_ref(),
+                        (token_hash(key.iter(), k) % self.config.partitions as u64) as usize,
+                        &key.to_vec(),
                     )?;
                 }
             }
@@ -953,12 +1074,18 @@ impl MetaMdbg {
         let paths = files.finish()?;
         record_graph_phase(k, "key_spool", started, phases);
         let started = Instant::now();
-        let mut support = HashMap::new();
+        let mut support = KeyTable::new(k, token_bytes);
         let record_bytes = k
             .checked_mul(token_bytes)
             .context("k-min-mer serialized record size overflow")?;
-        // Decoded keys remain u64 even when their disk encoding is native u32.
-        let decoded_record_bytes = k.checked_mul(8).context("k-min-mer record size overflow")?;
+        let decoded_width = if token_bytes == 4 && matches!(k, 4 | 5) {
+            4
+        } else {
+            8
+        };
+        let decoded_record_bytes = k
+            .checked_mul(decoded_width)
+            .context("k-min-mer record size overflow")?;
         // Parallelize independent count partitions without materializing every
         // partition at once. Estimates cover decoded words and worst-case owned
         // retained records; the resident support table remains a separate cost.
@@ -1008,9 +1135,9 @@ impl MetaMdbg {
         k: usize,
         phases: &mut std::collections::BTreeMap<String, f64>,
         plan: GraphKeyBatchPlan,
-    ) -> Result<HashMap<Vec<u64>, u32>> {
+    ) -> Result<KeyTable> {
         let started = Instant::now();
-        let mut indexed = HashMap::new();
+        let mut indexed = KeyTable::new(k, source.graph_token_bytes());
         // Batch candidate payload estimates scale with the shared worker pool;
         // one individually oversized cached read still runs alone.
         source.for_each_graph_batch(plan.decoded_bytes, |batch| {
@@ -1020,9 +1147,9 @@ impl MetaMdbg {
                     || (Vec::new(), Vec::new()),
                     |scratch, reads| {
                         inherited_key_candidates(
-                            reads
-                                .iter()
-                                .flat_map(|read| read.segments.iter().map(Vec::as_slice)),
+                            reads.iter().flat_map(|read| {
+                                read.segments.iter().map(|s| KeyRef::from_slice(s))
+                            }),
                             k,
                             &self.prior,
                             &indexed,
@@ -1034,9 +1161,7 @@ impl MetaMdbg {
             // Indexed collection, sorted local keys, and ordered merging keep
             // work deterministic without a shared mutable worker hash table.
             for candidates in candidates {
-                for (key, abundance) in candidates {
-                    indexed.entry(key).or_insert(abundance);
-                }
+                indexed.extend_table(candidates);
             }
             Ok(())
         })?;
@@ -1065,7 +1190,7 @@ impl MetaMdbg {
                     || (Vec::new(), Vec::new()),
                     |scratch, contigs| {
                         inherited_key_candidates(
-                            contigs.iter().map(Vec::as_slice),
+                            contigs.iter().map(PackedTokens::view),
                             k,
                             &self.prior,
                             &indexed,
@@ -1075,9 +1200,7 @@ impl MetaMdbg {
                 )
                 .collect();
             for candidates in candidates {
-                for (key, abundance) in candidates {
-                    indexed.entry(key).or_insert(abundance);
-                }
+                indexed.extend_table(candidates);
             }
         }
         log::debug!(
@@ -1133,7 +1256,7 @@ fn partitioned_read_keys(
     reads: &[TokenRead],
     k: usize,
     first: bool,
-    prior: &HashMap<Vec<u64>, u32>,
+    prior: &KeyTable,
     partitions: usize,
 ) -> Vec<Vec<(usize, Vec<u64>)>> {
     reads
@@ -1198,7 +1321,7 @@ fn collect_counted_partition(
     k: usize,
     first: bool,
     minimum: u32,
-    prior: &HashMap<Vec<u64>, u32>,
+    prior: &KeyTable,
     token_bytes: usize,
 ) -> Result<Vec<(Vec<u64>, u32)>> {
     match k {
@@ -1233,9 +1356,12 @@ fn collect_array_partition<const K: usize>(
     path: &Path,
     first: bool,
     minimum: u32,
-    prior: &HashMap<Vec<u64>, u32>,
+    prior: &KeyTable,
     token_bytes: usize,
 ) -> Result<Vec<(Vec<u64>, u32)>> {
+    if token_bytes == 4 {
+        return collect_narrow_array_partition::<K>(path, first, minimum, prior);
+    }
     let mut keys = load_array_key_partition_with_token_bytes::<K>(path, token_bytes)?;
     keys.par_sort_unstable();
     let mut counts = Vec::new();
@@ -1270,51 +1396,118 @@ fn collect_array_partition<const K: usize>(
         .collect())
 }
 
-/// Only novel, inherited-solid keys allocate their owned spelling. Reverse
-/// canonical lookups reuse worker scratch rather than allocating for every hit.
+fn collect_narrow_array_partition<const K: usize>(
+    path: &Path,
+    first: bool,
+    minimum: u32,
+    prior: &KeyTable,
+) -> Result<Vec<(Vec<u64>, u32)>> {
+    let mut keys = load_narrow_array_key_partition::<K>(path)?;
+    keys.par_sort_unstable();
+    let mut counts = Vec::new();
+    let mut retained = 0;
+    let mut at = 0;
+    while at < keys.len() {
+        let mut end = at + 1;
+        while end < keys.len() && keys[end] == keys[at] {
+            end += 1;
+        }
+        let abundance = if first {
+            (end - at).min(u32::MAX as usize) as u32
+        } else {
+            inherited_abundance_view(KeyRef::Narrow(&keys[at], false), K - 1, prior)
+        };
+        if abundance > 1 && (!first || abundance >= minimum) {
+            keys[retained] = keys[at];
+            counts.push(abundance);
+            retained += 1;
+        }
+        at = end;
+    }
+    keys.truncate(retained);
+    keys.shrink_to_fit();
+    Ok(keys
+        .into_iter()
+        .zip(counts)
+        .map(|(key, abundance)| (key.into_iter().map(u64::from).collect(), abundance))
+        .collect())
+}
+
+/// Store only the union of novel key windows in each source segment. Complete
+/// tuples never require their own allocation, including during high-k indexing.
 fn inherited_key_candidates<'a>(
-    segments: impl Iterator<Item = &'a [u64]>,
+    segments: impl Iterator<Item = KeyRef<'a>>,
     k: usize,
-    prior: &HashMap<Vec<u64>, u32>,
-    indexed: &HashMap<Vec<u64>, u32>,
-    scratch: &mut (Vec<u64>, Vec<u64>),
-) -> Vec<(Vec<u64>, u32)> {
-    let (reverse_key, reverse_previous) = scratch;
-    let mut local = HashMap::<Vec<u64>, u32>::new();
+    prior: &KeyTable,
+    indexed: &KeyTable,
+    _scratch: &mut (Vec<u64>, Vec<u64>),
+) -> KeyTable {
+    let mut local = KeyTable::new(k, prior.token_bytes());
     for tokens in segments {
-        for word in tokens.windows(k) {
-            let key = canonical_word_reusing(word, reverse_key);
-            if indexed.contains_key(key) || local.contains_key(key) {
+        // A collision chain refers to borrowed windows of this source segment;
+        // complete comparisons preserve exact identity even on hash collision.
+        let mut heads = HashMap::<u128, usize>::new();
+        let mut pending = Vec::<(usize, u32, usize)>::new();
+        for (position, word) in tokens.windows(k).enumerate() {
+            let key_view = word.canonicalized();
+            if indexed.contains_view(key_view) || local.contains_view(key_view) {
+                continue;
+            }
+            let fingerprint = key_view.fingerprint();
+            let mut cursor = heads.get(&fingerprint).copied().unwrap_or(usize::MAX);
+            let mut duplicate = false;
+            while cursor != usize::MAX {
+                let (old, _, next) = pending[cursor];
+                if tokens.slice(old, old + k).canonicalized() == key_view {
+                    duplicate = true;
+                    break;
+                }
+                cursor = next;
+            }
+            if duplicate {
                 continue;
             }
             let abundance = word
                 .windows(k - 1)
                 .map(|previous| {
                     prior
-                        .get(canonical_word_reusing(previous, reverse_previous))
+                        .get_view(previous.canonicalized())
                         .copied()
                         .unwrap_or(1)
                 })
                 .min()
                 .unwrap_or(1);
             if abundance > 1 {
-                local.insert(key.to_vec(), abundance);
+                let next = heads
+                    .insert(fingerprint, pending.len())
+                    .unwrap_or(usize::MAX);
+                pending.push((position, abundance, next));
             }
         }
+        // Pending positions are in source order. Merge overlapping windows so
+        // sparse novel keys never retain an otherwise unused full read.
+        let mut begin = 0;
+        while begin < pending.len() {
+            let start = pending[begin].0;
+            let mut end = begin + 1;
+            let mut last = start + k;
+            while end < pending.len() && pending[end].0 <= last {
+                last = last.max(pending[end].0 + k);
+                end += 1;
+            }
+            let path = local.append_path_view(tokens.slice(start, last));
+            for &(position, abundance, _) in &pending[begin..end] {
+                local.insert_window_view(
+                    path,
+                    position - start,
+                    tokens.slice(position, position + k),
+                    abundance,
+                );
+            }
+            begin = end;
+        }
     }
-    let mut result: Vec<_> = local.into_iter().collect();
-    result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    result
-}
-
-fn canonical_word_reusing<'a>(tokens: &'a [u64], reverse: &'a mut Vec<u64>) -> &'a [u64] {
-    if tokens.iter().rev().cmp(tokens.iter()).is_lt() {
-        reverse.clear();
-        reverse.extend(tokens.iter().rev().copied());
-        reverse
-    } else {
-        tokens
-    }
+    local
 }
 
 /// Borrow forward canonical words for lookups. Reverse words need one owned
@@ -1330,24 +1523,22 @@ fn canonical_word(tokens: &[u64]) -> Cow<'_, [u64]> {
 /// Both previous-k constituents must survive. Reversing the whole current word
 /// only swaps/reverses those constituents, so eligibility can be tested before
 /// allocating its canonical spelling. Early failure does not alter abundances.
-fn inherited_allowed(key: &[u64], previous_k: usize, prior: &HashMap<Vec<u64>, u32>) -> bool {
-    key.windows(previous_k).all(|word| {
-        prior
-            .get(canonical_word(word).as_ref())
-            .copied()
-            .unwrap_or(1)
-            > 1
-    })
+fn inherited_allowed(key: &[u64], previous_k: usize, prior: &KeyTable) -> bool {
+    inherited_allowed_view(KeyRef::from_slice(key), previous_k, prior)
 }
 
-fn inherited_abundance(key: &[u64], previous_k: usize, prior: &HashMap<Vec<u64>, u32>) -> u32 {
+fn inherited_allowed_view(key: KeyRef<'_>, previous_k: usize, prior: &KeyTable) -> bool {
     key.windows(previous_k)
-        .map(|window| {
-            prior
-                .get(canonical_word(window).as_ref())
-                .copied()
-                .unwrap_or(1)
-        })
+        .all(|word| prior.get_view(word.canonicalized()).copied().unwrap_or(1) > 1)
+}
+
+fn inherited_abundance(key: &[u64], previous_k: usize, prior: &KeyTable) -> u32 {
+    inherited_abundance_view(KeyRef::from_slice(key), previous_k, prior)
+}
+
+fn inherited_abundance_view(key: KeyRef<'_>, previous_k: usize, prior: &KeyTable) -> u32 {
+    key.windows(previous_k)
+        .map(|window| prior.get_view(window.canonicalized()).copied().unwrap_or(1))
         .min()
         .unwrap_or(1)
 }
@@ -1357,7 +1548,7 @@ fn inherited_abundance(key: &[u64], previous_k: usize, prior: &HashMap<Vec<u64>,
 /// windowed k=17..31 may require full u64 words and must not lose high bits.
 /// The reference compares (out[0] << 64) | out[1]. This remains an ordering
 /// hash; graph identity always uses the complete token sequence.
-fn native_unitig_hash(tokens: &[u64]) -> u128 {
+pub(crate) fn native_unitig_hash(tokens: &[u64]) -> u128 {
     const C1: u64 = 0x87c37b91114253d5;
     const C2: u64 = 0x4cf5ad432745937f;
     fn fmix(mut value: u64) -> u64 {
@@ -1427,7 +1618,12 @@ fn reverse_spelling(tokens: &mut [u64], handles: &mut [usize]) {
 
 /// Active computeUnitigNode2 circular origin followed by
 /// computeDeterministicUnitigs full-spelling strand normalization.
-fn native_initial_spelling(tokens: &mut Vec<u64>, handles: &mut [usize], circular: bool, k: usize) {
+pub(crate) fn native_initial_spelling(
+    tokens: &mut Vec<u64>,
+    handles: &mut [usize],
+    circular: bool,
+    k: usize,
+) {
     if circular {
         let (mut origin, reverse, hash) = tokens
             .windows(k)
@@ -1457,81 +1653,8 @@ fn native_initial_spelling(tokens: &mut Vec<u64>, handles: &mut [usize], circula
     }
 }
 
-struct InitialUnitig {
-    tokens: Vec<u64>,
-    handles: Vec<usize>,
-}
-
-/// ComputeUnitigFunctor::computeUnitigNode2 walks oriented k-min-mers. A
-/// reverse-palindromic unitig can contain BOTH handles of a physical key;
-/// physical-node visitation would truncate that native spelling and abundance.
-fn native_initial_unitigs(mdbg: &Mdbg) -> Vec<InitialUnitig> {
-    let predecessor = |handle: usize| {
-        let mut neighbors = mdbg.outgoing(handle ^ 1);
-        for h in &mut neighbors {
-            *h ^= 1;
-        }
-        neighbors
-    };
-    let mut used = vec![false; mdbg.nodes.len()];
-    let mut unitigs = Vec::new();
-    for id in 0..mdbg.nodes.len() {
-        if used[id] {
-            continue;
-        }
-        let source = 2 * id;
-        let mut handles = vec![source];
-        let mut circular = false;
-        loop {
-            let successors = mdbg.outgoing(*handles.last().unwrap());
-            if successors.len() != 1 || predecessor(successors[0]).len() != 1 {
-                break;
-            }
-            let next = successors[0];
-            if next == source {
-                circular = true;
-                break;
-            }
-            handles.push(next);
-        }
-        if !circular {
-            let mut start = source;
-            let mut left = Vec::new();
-            loop {
-                let predecessors = predecessor(start);
-                if predecessors.len() != 1 || mdbg.outgoing(predecessors[0]).len() != 1 {
-                    break;
-                }
-                start = predecessors[0];
-                left.push(start);
-            }
-            left.reverse();
-            left.extend(handles);
-            handles = left;
-        }
-        let mut tokens = mdbg.nodes[handles[0] / 2].tokens.clone();
-        if handles[0] % 2 == 1 {
-            tokens.reverse();
-        }
-        for &handle in &handles[1..] {
-            let node = &mdbg.nodes[handle / 2];
-            tokens.push(if handle % 2 == 0 {
-                *node.tokens.last().unwrap()
-            } else {
-                node.tokens[0]
-            });
-        }
-        for &handle in &handles {
-            used[handle / 2] = true;
-        }
-        native_initial_spelling(&mut tokens, &mut handles, circular, mdbg.k);
-        unitigs.push(InitialUnitig { tokens, handles });
-    }
-    unitigs
-}
-
 fn initial_unitig_graph(
-    support: &HashMap<Vec<u64>, u32>,
+    support: &KeyTable,
     k: usize,
     spacing: f64,
     directory: &Path,
@@ -1539,79 +1662,17 @@ fn initial_unitig_graph(
     phases: &mut std::collections::BTreeMap<String, f64>,
 ) -> Result<UnitigGraph> {
     let started = Instant::now();
-    let nodes = support
-        .par_iter()
-        .map(|(tokens, abundance)| Kminmer {
-            tokens: tokens.clone(),
-            abundance: *abundance as f64,
-            observed: *abundance,
-        })
-        .collect();
-    let mdbg = Mdbg::from_nodes(nodes, k, Some((directory, partitions)))?;
-    record_graph_phase(k, "kminmer_topology", started, phases);
-    let started = Instant::now();
-    let mut paths = native_initial_unitigs(&mdbg);
-    // CreateMdbg::computeDeterministicUnitigs runs after initial compaction,
-    // before indexing unitig edges. These IDs affect later ties and DNA paths.
-    paths.par_sort_by_cached_key(|path| native_unitig_hash(&path.tokens));
-    let mut graph = UnitigGraph::new(k, spacing);
-    let mut starts: HashMap<usize, Vec<usize>> = HashMap::new();
-    for path in &paths {
-        let tokens = path.tokens.clone();
-        let abundances = path
-            .handles
-            .iter()
-            .map(|h| mdbg.nodes[h / 2].abundance as u32)
-            .collect();
-        let id = graph.add_node(Unitig {
-            tokens,
-            abundances,
-            members: Vec::new(),
-            edge_node: false,
-        });
-        // A full reverse-palindrome has equivalent forward/reverse starts.
-        // Preserve both occurrences instead of overwriting one physical owner.
-        starts.entry(path.handles[0]).or_default().push(2 * id);
-        starts
-            .entry(*path.handles.last().unwrap() ^ 1)
-            .or_default()
-            .push(2 * id + 1);
-    }
-    for (id, path) in paths.iter().enumerate() {
-        // Both physical ends must be inspected. A link between two stored
-        // forward starts is outgoing only in their reverse orientations; it
-        // cannot be recovered by adding RC mates of forward-end links alone.
-        for (end, from) in [
-            (*path.handles.last().unwrap(), 2 * id),
-            (path.handles[0] ^ 1, 2 * id + 1),
-        ] {
-            for next in mdbg.outgoing(end) {
-                if let Some(targets) = starts.get(&next) {
-                    for &target in targets {
-                        // Active getSuccessors_unitig/getPredecessors_unitig
-                        // exclude an arc to the same physical unitig's RC.
-                        if target == (from ^ 1) {
-                            continue;
-                        }
-                        graph.add_link(from, target, k - 1);
-                    }
-                }
-            }
-        }
-    }
-    graph.validate()?;
-    record_graph_phase(k, "initial_compaction", started, phases);
+    let graph = crate::metamdbg_initial::compact_initial_graph(
+        support, k, spacing, directory, partitions, phases,
+    )?;
+    record_graph_phase(k, "compact_initial_graph", started, phases);
     Ok(graph)
 }
 
 /// Topology-preserving k→k+1 transformation: replace supported long-unitig
 /// edges by explicit current-k edge nodes, resolve old singleton junctions,
 /// discard unsupported unitigs, then recompact and recompute per-key coverage.
-fn next_unitig_graph(
-    mut graph: UnitigGraph,
-    k: usize,
-    support: &HashMap<Vec<u64>, u32>,
-) -> Result<UnitigGraph> {
+fn next_unitig_graph(mut graph: UnitigGraph, k: usize, support: &KeyTable) -> Result<UnitigGraph> {
     let previous_k = graph.k;
     ensure!(k == previous_k + 1, "multiplex k must increase by one");
     let mut processed = HashSet::new();
@@ -1661,7 +1722,7 @@ fn next_unitig_graph(
                 .unwrap()
                 .tokens
                 .windows(k)
-                .any(|key| !support.contains_key(canonical_word(key).as_ref()))
+                .any(|key| !support.contains_view(key.canonicalized()))
         })
         .collect();
     for id in unsupported {
@@ -1737,12 +1798,7 @@ fn next_unitig_graph(
         node.abundances = node
             .tokens
             .windows(k)
-            .map(|key| {
-                support
-                    .get(canonical_word(key).as_ref())
-                    .copied()
-                    .unwrap_or(1)
-            })
+            .map(|key| support.get_view(key.canonicalized()).copied().unwrap_or(1))
             .collect();
         node.abundances.sort_unstable();
         node.edge_node = false;
@@ -1769,17 +1825,13 @@ fn native_multiplex_overlap(
     }
 }
 
-fn add_edge_node(
-    graph: &mut UnitigGraph,
-    tokens: Vec<u64>,
-    support: &HashMap<Vec<u64>, u32>,
-) -> usize {
+fn add_edge_node(graph: &mut UnitigGraph, tokens: Vec<u64>, support: &KeyTable) -> usize {
     let abundance = support
         .get(canonical_word(&tokens).as_ref())
         .copied()
         .unwrap_or(1);
     graph.add_node(Unitig {
-        tokens,
+        tokens: tokens.into(),
         abundances: vec![abundance],
         members: Vec::new(),
         edge_node: true,

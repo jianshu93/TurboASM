@@ -227,6 +227,11 @@ thread_local! {
     static DP_ARENA: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Release this worker's idle POA arena at a completed alignment phase boundary.
+pub(crate) fn release_current_thread_scratch() {
+    let _ = DP_ARENA.try_with(|pool| *pool.borrow_mut() = Vec::new());
+}
+
 #[derive(Clone, Copy, Default)]
 struct FastRow {
     start: usize,

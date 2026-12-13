@@ -8,10 +8,21 @@ use crate::store::ReadStore;
 use anyhow::{Result, anyhow, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    io::{BufReader, BufWriter, Seek, Write},
+    path::Path,
+};
+
+#[path = "polish_edit.rs"]
+mod edit;
 
 #[path = "polish_exact.rs"]
 mod exact;
+
+#[path = "polish_read_cache.rs"]
+mod read_cache;
+use read_cache::DonorReadCache;
 
 #[derive(Clone, Debug)]
 pub struct PolishConfig {
@@ -86,12 +97,16 @@ pub struct Window {
 }
 impl Window {
     pub fn hash(&self) -> u64 {
-        self.sequence
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| u64::from(b) * self.quality.get(i).map_or(1, |&q| u64::from(q)))
-            .sum()
+        window_hash(&self.sequence, &self.quality)
     }
+}
+
+fn window_hash(sequence: &[u8], quality: &[u8]) -> u64 {
+    sequence
+        .iter()
+        .enumerate()
+        .map(|(i, &base)| u64::from(base) * quality.get(i).map_or(1, |&q| u64::from(q)))
+        .sum()
 }
 
 fn parameters() -> Params {
@@ -622,62 +637,30 @@ pub fn select_mappings(mappings: Vec<Mapping>, read_length: usize) -> Vec<Mappin
     }
     selected
 }
-fn parse_cigar(text: &str) -> Result<Vec<(usize, u8)>> {
-    let mut size = 0usize;
-    let mut result = Vec::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_digit() {
-            size = size
-                .checked_mul(10)
-                .and_then(|n| n.checked_add((byte - b'0') as usize))
-                .ok_or_else(|| anyhow!("CIGAR length overflow"))?;
-        } else {
-            ensure!(
-                size > 0 && b"MID=X".contains(&byte),
-                "invalid edit-alignment CIGAR"
-            );
-            result.push((size, byte));
-            size = 0;
+// Only these coordinates are needed after forward-only mapping arbitration.
+// Spooling them lets the mapper index be destroyed before donor windows grow.
+#[derive(Serialize, Deserialize)]
+struct MappedSpan {
+    target_id: usize,
+    target_len: usize,
+    query_start: usize,
+    query_end: usize,
+    target_start: usize,
+    target_end: usize,
+}
+impl From<&Mapping> for MappedSpan {
+    fn from(mapping: &Mapping) -> Self {
+        Self {
+            target_id: mapping.target_id,
+            target_len: mapping.target_len,
+            query_start: mapping.query_start,
+            query_end: mapping.query_end,
+            target_start: mapping.target_start,
+            target_end: mapping.target_end,
         }
     }
-    ensure!(size == 0, "incomplete edit-alignment CIGAR");
-    Ok(result)
 }
-fn edit_alignment(query: &[u8], target: &[u8]) -> Result<Vec<(usize, u8)>> {
-    if query == target {
-        return Ok(vec![(query.len(), b'M')]);
-    }
-    let scoring = crate::mapper::api::DpScoring {
-        match_score: 0,
-        mismatch: 1,
-        gap_open: 0,
-        gap_extend: 1,
-        gap_open2: 0,
-        gap_extend2: 0,
-    };
-    let query = crate::mapper::api::encode_nt4(query);
-    let target = crate::mapper::api::encode_nt4(target);
-    let mut band = query.len().abs_diff(target.len()).saturating_add(64);
-    loop {
-        let full = band >= query.len().max(target.len());
-        let alignment = crate::mapper::api::dp_global(
-            &query,
-            &target,
-            &scoring,
-            if full { -1 } else { band as i32 },
-        );
-        // Every path leaving this diagonal band incurs at least band errors.
-        // Retry wider until the achieved edit score proves the band sufficient.
-        if full || (alignment.score.unsigned_abs() as usize) < band {
-            ensure!(
-                alignment.query_end == query.len() && alignment.target_end == target.len(),
-                "incomplete global edit alignment"
-            );
-            return parse_cigar(&alignment.cigar);
-        }
-        band = band.saturating_mul(2);
-    }
-}
+
 /// Collect native inclusive-backbone window fragments from one retained map.
 pub fn collect_windows(
     mapping: &Mapping,
@@ -685,12 +668,74 @@ pub fn collect_windows(
     quality: &[u8],
     reference: &[u8],
 ) -> Result<Vec<(usize, Window)>> {
+    collect_span_windows(&MappedSpan::from(mapping), sequence, quality, reference)
+}
+
+// Eligibility and selection keys are fixed while the oriented source batch
+// is alive; retained windows need only immutable original-read coordinates.
+#[derive(Clone, Copy)]
+struct WindowCoordinates {
+    query_start: usize,
+    query_end: usize,
+    start: usize,
+    end: usize,
+    score: f32,
+    hash: u64,
+}
+
+fn collect_span_windows(
+    mapping: &MappedSpan,
+    sequence: &[u8],
+    quality: &[u8],
+    reference: &[u8],
+) -> Result<Vec<(usize, Window)>> {
+    Ok(
+        collect_span_coordinates(mapping, sequence, quality, reference)?
+            .into_iter()
+            .map(|(index, span)| {
+                (
+                    index,
+                    Window {
+                        sequence: sequence[span.query_start..span.query_end].to_vec(),
+                        quality: if quality.is_empty() {
+                            Vec::new()
+                        } else {
+                            quality[span.query_start..span.query_end].to_vec()
+                        },
+                        start: span.start,
+                        end: span.end,
+                        score: span.score,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+fn collect_span_coordinates(
+    mapping: &MappedSpan,
+    sequence: &[u8],
+    quality: &[u8],
+    reference: &[u8],
+) -> Result<Vec<(usize, WindowCoordinates)>> {
     let query = &sequence[mapping.query_start..mapping.query_end];
     let target = &reference[mapping.target_start..mapping.target_end];
     if query.is_empty() || target.is_empty() {
         return Ok(Vec::new());
     }
-    let cigar = edit_alignment(query, target)?;
+    // No alignment can contain more exact matches than the shorter span.
+    // Apply the existing identity test to that upper bound before traceback.
+    // Mapping coverage was recorded separately and remains unchanged.
+    let mappable = ((mapping.query_end - mapping.query_start)
+        .max(mapping.target_end - mapping.target_start)
+        + mapping.query_start.min(mapping.target_start)
+        + (sequence.len() - mapping.query_end).min(mapping.target_len - mapping.target_end))
+    .max(1);
+    let identity_upper = (query.len().min(target.len()) as f64 / mappable as f64) as f32;
+    if identity_upper < 0.9_f32 {
+        return Ok(Vec::new());
+    }
+    let cigar = edit::align(query, target)?;
     let (mut q, mut t, mut matches) = (0usize, 0usize, 0usize);
     for &(length, op) in &cigar {
         match op {
@@ -706,7 +751,7 @@ pub fn collect_windows(
             _ => unreachable!(),
         }
     }
-    let identity = (matches as f64 / mappable_length(mapping, sequence.len()).max(1) as f64) as f32;
+    let identity = (matches as f64 / mappable as f64) as f32;
     if identity < 0.9 {
         return Ok(Vec::new());
     }
@@ -740,16 +785,20 @@ pub fn collect_windows(
         let offset = index * 500;
         result.push((
             index,
-            Window {
-                sequence: sequence[begin.1..end.1].to_vec(),
-                quality: if quality.is_empty() {
-                    vec![]
-                } else {
-                    quality[begin.1..end.1].to_vec()
-                },
+            WindowCoordinates {
+                query_start: begin.1,
+                query_end: end.1,
                 start: begin.0 - offset,
                 end: end.0 - offset - 1,
                 score: identity,
+                hash: window_hash(
+                    &sequence[begin.1..end.1],
+                    if quality.is_empty() {
+                        &[]
+                    } else {
+                        &quality[begin.1..end.1]
+                    },
+                ),
             },
         ));
     }
@@ -811,16 +860,17 @@ fn window_points(
 #[derive(Default)]
 struct CollectedRead {
     intervals: Vec<(usize, usize, usize)>,
-    candidates: Vec<(usize, usize, Window)>,
+    candidates: Vec<(usize, usize, RankedWindow)>,
 }
 
 fn collect_read_mappings(
-    mappings: Vec<Mapping>,
+    read_id: usize,
+    reverse: bool,
+    selected: &[MappedSpan],
     sequence: &[u8],
     quality: &[u8],
     references: &[&[u8]],
 ) -> Result<CollectedRead> {
-    let selected = select_mappings(mappings, sequence.len());
     let mut output = CollectedRead::default();
     for mapping in selected {
         let target = mapping.target_id;
@@ -831,50 +881,80 @@ fn collect_read_mappings(
             .intervals
             .push((target, mapping.target_start, mapping.target_end));
         output.candidates.extend(
-            collect_windows(&mapping, sequence, quality, reference)?
+            collect_span_coordinates(mapping, sequence, quality, reference)?
                 .into_iter()
-                .map(|(index, window)| (target, index, window)),
+                .map(|(index, span)| (target, index, RankedWindow::new(read_id, reverse, span))),
         );
     }
     Ok(output)
 }
 
-// A donor's bytes and score never change after collection. Keep selection keys
-// beside it so a full panel does not rehash every retained sequence for every
-// excess candidate. The public Window layout and observer API stay unchanged.
-#[derive(Clone)]
+// Retained panels own only immutable source spans, never donor DNA or quality
+// bodies. Query coordinates refer to the recruitment-oriented original read;
+// the forward-only mapper arbitration introduces no additional strand XOR.
+#[derive(Clone, Copy)]
 struct RankedWindow {
-    window: Window,
-    distance: usize,
+    read_id: usize,
+    query_start: usize,
+    query_end: usize,
+    start: usize,
+    end: usize,
     hash: u64,
+    score: f32,
+    reverse: bool,
 }
 impl RankedWindow {
-    fn new(window: Window) -> Self {
+    fn new(read_id: usize, reverse: bool, span: WindowCoordinates) -> Self {
         Self {
-            distance: window.sequence.len().abs_diff(500),
-            hash: window.hash(),
-            window,
+            read_id,
+            query_start: span.query_start,
+            query_end: span.query_end,
+            start: span.start,
+            end: span.end,
+            hash: span.hash,
+            score: span.score,
+            reverse,
         }
+    }
+    fn distance(&self) -> usize {
+        (self.query_end - self.query_start).abs_diff(500)
+    }
+    fn materialize(self, store: &ReadStore, cache: &DonorReadCache) -> Result<Window> {
+        let (sequence, quality) = cache.materialize(
+            store,
+            self.read_id,
+            self.query_start,
+            self.query_end,
+            self.reverse,
+        )?;
+        Ok(Window {
+            sequence,
+            quality,
+            start: self.start,
+            end: self.end,
+            score: self.score,
+        })
     }
 }
 
-fn index_window(windows: &mut Vec<RankedWindow>, candidate: Window) {
-    let candidate = RankedWindow::new(candidate);
+fn index_window(windows: &mut Vec<RankedWindow>, candidate: RankedWindow) {
+    let distance = candidate.distance();
+    let hash = candidate.hash;
+    // Eligibility and hashes were fixed before the decoded source batch ended.
     // Native maxWindowCopies=100 reserves one copy for the backbone.
     if windows.len() < 99 {
         windows.push(candidate);
         return;
     }
-    let distance = candidate.distance;
     let worst_incomplete = windows
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.distance >= distance && w.distance > 10)
-        .max_by_key(|(i, w)| (w.distance, w.hash, std::cmp::Reverse(*i)))
+        .filter(|(_, w)| w.distance() >= distance && w.distance() > 10)
+        .max_by_key(|(i, w)| (w.distance(), w.hash, std::cmp::Reverse(*i)))
         .map(|(i, _)| i);
     if let Some(i) = worst_incomplete {
-        let previous = windows[i].distance;
-        if previous != distance || candidate.hash < windows[i].hash {
+        let previous = windows[i].distance();
+        if previous != distance || hash < windows[i].hash {
             windows[i] = candidate;
         }
     } else if distance <= 10 {
@@ -882,17 +962,15 @@ fn index_window(windows: &mut Vec<RankedWindow>, candidate: Window) {
             .iter()
             .enumerate()
             .min_by(|(a, x), (b, y)| {
-                x.window
-                    .score
-                    .total_cmp(&y.window.score)
+                x.score
+                    .total_cmp(&y.score)
                     .then_with(|| y.hash.cmp(&x.hash))
                     .then(a.cmp(b))
             })
             .map(|(i, _)| i)
             .unwrap();
-        if candidate.window.score > windows[worst].window.score
-            || (candidate.window.score == windows[worst].window.score
-                && candidate.hash < windows[worst].hash)
+        if candidate.score > windows[worst].score
+            || (candidate.score == windows[worst].score && hash < windows[worst].hash)
         {
             windows[worst] = candidate;
         }
@@ -903,10 +981,15 @@ fn polish_ranked_window(
     backbone: &[u8],
     mut ranked: Vec<RankedWindow>,
     last: bool,
+    store: &ReadStore,
+    read_cache: &DonorReadCache,
 ) -> Result<(Vec<Window>, Vec<u8>)> {
     // Stable sorting preserves stream order when both keys are identical.
-    ranked.sort_by_key(|w| (w.window.start, w.hash));
-    let donors: Vec<_> = ranked.into_iter().map(|w| w.window).collect();
+    ranked.sort_by_key(|w| (w.start, w.hash));
+    let donors: Vec<_> = ranked
+        .into_iter()
+        .map(|window| window.materialize(store, read_cache))
+        .collect::<Result<_>>()?;
     let sequence = polish_ordered_window(backbone, &donors, last)?;
     Ok((donors, sequence))
 }
@@ -962,7 +1045,7 @@ fn polish_inner<F>(
     recruitments: &[ReadPlacement],
     partitions: &[ReadPartition],
     config: &PolishConfig,
-    _scratch: &Path,
+    scratch: &Path,
     observer: F,
 ) -> Result<PolishStats>
 where
@@ -976,6 +1059,11 @@ where
         .iter()
         .map(|p| (p.read_id, p.reverse))
         .collect();
+    // The cap covers retained decoded source bodies and cache metadata. It
+    // excludes in-flight reads and active donor panels. Four pipeline cohorts
+    // can retain these caches simultaneously, for a total of at most 32 MiB.
+    let read_cache_bytes = (config.memory_gb.saturating_mul(1usize << 30) / 256).min(8 * (1 << 20));
+    let read_cache = DonorReadCache::new(read_cache_bytes);
     let mut stats = PolishStats {
         passes: 2,
         partitions: partitions.len(),
@@ -1001,11 +1089,11 @@ where
                 partition.read_ids.len(),
             );
             let records: Vec<_> = active
-                .par_iter()
+                .iter()
                 .map(|&id| {
                     (
-                        pieces[id].contig.id.clone(),
-                        pieces[id].contig.sequence.clone(),
+                        pieces[id].contig.id.as_str(),
+                        pieces[id].contig.sequence.as_slice(),
                     )
                 })
                 .collect();
@@ -1015,8 +1103,56 @@ where
                 Preset::MapHifi
             })
             .cigar(false)
-            .from_seqs(records)?;
+            .from_borrowed_seqs(&records)?;
+            drop(records);
             mapper.options_mut().chaining.min_chain_score = 500;
+            std::fs::create_dir_all(scratch)?;
+            let mut mapping_spool = BufWriter::new(tempfile::tempfile_in(scratch)?);
+            let mut cursor = 0;
+            while cursor < partition.read_ids.len() {
+                let batch_start = cursor;
+                let mut bases = 0;
+                while cursor < partition.read_ids.len()
+                    && (bases < config.batch_bases || cursor == batch_start)
+                {
+                    bases += store.read_length(partition.read_ids[cursor])?;
+                    cursor += 1;
+                }
+                // Quality is irrelevant to mapping; decode it only in the
+                // later donor-extraction phase after releasing the index.
+                let batch = partition.read_ids[batch_start..cursor]
+                    .par_iter()
+                    .map(|&read_id| -> Result<_> {
+                        let (_, mut sequence) = store.get(read_id)?;
+                        if orientation.get(&read_id) == Some(&true) {
+                            sequence = crate::io::reverse_complement(&sequence);
+                        }
+                        Ok(sequence)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mapped = batch
+                    .par_iter()
+                    .map_init(MappingSession::default, |session, sequence| {
+                        // Native passes qname=nullptr. Keep identical mapper
+                        // options, query bytes and ordered arbitration.
+                        let result = mapper.map_seq_with_session("", sequence, session);
+                        select_mappings(result.mappings, sequence.len())
+                            .iter()
+                            .filter(|mapping| mapping.target_id < active.len())
+                            .map(MappedSpan::from)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                stats.reads_mapped += batch.len();
+                for mappings in mapped {
+                    bincode::serialize_into(&mut mapping_spool, &mappings)?;
+                }
+            }
+            drop(mapper);
+            mapping_spool.flush()?;
+            let mut mapping_file = mapping_spool.into_inner()?;
+            mapping_file.rewind()?;
+            let mut mapping_spool = BufReader::new(mapping_file);
             let mut windows: Vec<Vec<Vec<RankedWindow>>> = active
                 .par_iter()
                 .map(|&id| vec![Vec::new(); pieces[id].contig.sequence.len().div_ceil(500)])
@@ -1049,30 +1185,29 @@ where
                         Ok((read_id, sequence, quality))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let mappings: Vec<Vec<MappedSpan>> = (0..batch.len())
+                    .map(|_| bincode::deserialize_from(&mut mapping_spool))
+                    .collect::<std::result::Result<_, _>>()?;
                 let mapped = batch
                     .par_iter()
-                    .map_init(
-                        MappingSession::default,
-                        |session, (read_id, sequence, quality)| -> Result<_> {
-                            // Native passes qname=nullptr, so neither read-header
-                            // hashing nor same-name diagonal filtering applies.
-                            let result = mapper.map_seq_with_session("", sequence, session);
-                            let collected = collect_read_mappings(
-                                result.mappings,
-                                sequence,
-                                quality,
-                                &references,
-                            )?;
-                            Ok((*read_id, collected))
-                        },
-                    )
+                    .zip(mappings.par_iter())
+                    .map(|((read_id, sequence, quality), selected)| -> Result<_> {
+                        let collected = collect_read_mappings(
+                            *read_id,
+                            orientation.get(read_id) == Some(&true),
+                            selected,
+                            sequence,
+                            quality,
+                            &references,
+                        )?;
+                        Ok((*read_id, collected))
+                    })
                     .collect::<Result<Vec<_>>>()?;
-                stats.reads_mapped += batch.len();
                 // Bucket in the unchanged source-read/mapping order. Only
                 // different targets are independent; never reorder candidates
                 // competing for the same 99-copy panel. Buckets live for this
                 // input batch, bounding transient metadata by batch_bases.
-                let mut by_target: Vec<Vec<(usize, Window)>> =
+                let mut by_target: Vec<Vec<(usize, RankedWindow)>> =
                     (0..active.len()).map(|_| Vec::new()).collect();
                 for (_read_id, collected) in mapped {
                     let CollectedRead {
@@ -1102,7 +1237,7 @@ where
                         }
                     });
             }
-            drop(mapper);
+            drop(mapping_spool);
             drop(references);
             log::debug!(
                 "Native polishing panel mapping complete; computing {} windows across {} contigs with {} workers",
@@ -1141,8 +1276,13 @@ where
                             .map(|(index, ranked)| {
                                 let backbone =
                                     &original[index * 500..original.len().min((index + 1) * 500)];
-                                let (donors, sequence) =
-                                    polish_ranked_window(backbone, ranked, index == last)?;
+                                let (donors, sequence) = polish_ranked_window(
+                                    backbone,
+                                    ranked,
+                                    index == last,
+                                    store,
+                                    &read_cache,
+                                )?;
                                 observer(pass, id, index, backbone, &donors, &sequence);
                                 Ok(sequence)
                             })

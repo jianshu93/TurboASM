@@ -1,0 +1,297 @@
+//! Compact mutable adjacency for the native unitig graph.
+//!
+//! Small successor lists are contiguous eight-byte records. Hubs acquire a
+//! target-to-slot index once, so insertion, overlap lookup and swap deletion do
+//! not repeatedly walk a growing list. Reverse-complement arcs normally encode
+//! incoming adjacency; a sparse exception index records the genuinely directed
+//! arcs used during native tip detachment.
+use hashbrown::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+
+const INDEX_AT: usize = 32;
+const DROP_INDEX_BELOW: usize = 16;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Edge {
+    target: u32,
+    overlap: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Successors {
+    edges: Vec<Edge>,
+    index: Option<Box<HashMap<u32, u32>>>,
+}
+
+impl Successors {
+    fn find(&self, target: u32) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(&target).map(|&i| i as usize),
+            None => self.edges.iter().position(|edge| edge.target == target),
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = (self.edges.len() > INDEX_AT).then(|| {
+            Box::new(
+                self.edges
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, edge)| {
+                        (
+                            edge.target,
+                            u32::try_from(slot).expect("unitig adjacency exceeds u32 capacity"),
+                        )
+                    })
+                    .collect(),
+            )
+        });
+    }
+
+    fn set(&mut self, target: u32, overlap: u32) {
+        if let Some(slot) = self.find(target) {
+            self.edges[slot].overlap = overlap;
+            return;
+        }
+        let slot = u32::try_from(self.edges.len()).expect("unitig degree exceeds u32 capacity");
+        self.edges.push(Edge { target, overlap });
+        if let Some(index) = &mut self.index {
+            index.insert(target, slot);
+        } else if self.edges.len() > INDEX_AT {
+            self.rebuild_index();
+        }
+    }
+
+    fn remove(&mut self, target: u32) -> bool {
+        let Some(slot) = self.find(target) else {
+            return false;
+        };
+        self.edges.swap_remove(slot);
+        if let Some(index) = &mut self.index {
+            index.remove(&target);
+            if slot < self.edges.len() {
+                index.insert(self.edges[slot].target, slot as u32);
+            }
+            if self.edges.len() < DROP_INDEX_BELOW {
+                self.index = None;
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self) {
+        // Stable sorting makes duplicate arcs obey update_edge's last-write
+        // overlap semantics, including external/bulk construction inputs.
+        self.edges.sort_by_key(|edge| edge.target);
+        let mut kept = 0;
+        for i in 0..self.edges.len() {
+            let edge = self.edges[i];
+            if kept != 0 && self.edges[kept - 1].target == edge.target {
+                self.edges[kept - 1] = edge;
+            } else {
+                self.edges[kept] = edge;
+                kept += 1;
+            }
+        }
+        self.edges.truncate(kept);
+        self.rebuild_index();
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct CompactAdjacency {
+    successors: Vec<Successors>,
+    // Usually empty. Unlike inferring all incoming arcs from RC successors,
+    // this also handles the deliberately asymmetric native tip mutation phase.
+    asymmetric_incoming: HashMap<u32, HashSet<u32>>,
+    // Real inputs use u32-sized overlaps. Keep usize semantics for an unusually
+    // long spelling without silently narrowing or inflating every normal arc.
+    large_overlaps: HashMap<(u32, u32), usize>,
+    pending: bool,
+}
+
+impl CompactAdjacency {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add_handle(&mut self) -> usize {
+        let handle = self.successors.len();
+        u32::try_from(handle).expect("unitig graph exceeds u32 handle capacity");
+        self.successors.push(Successors::default());
+        handle
+    }
+
+    fn handles(&self, from: usize, to: usize) -> (u32, u32) {
+        assert!(from < self.successors.len() && to < self.successors.len());
+        (from as u32, to as u32)
+    }
+
+    fn pack_overlap(&mut self, from: u32, to: u32, overlap: usize) -> u32 {
+        if let Ok(value) = u32::try_from(overlap) {
+            self.large_overlaps.remove(&(from, to));
+            value
+        } else {
+            self.large_overlaps.insert((from, to), overlap);
+            u32::MAX
+        }
+    }
+
+    fn unpack_overlap(&self, from: u32, edge: Edge) -> usize {
+        if edge.overlap == u32::MAX {
+            self.large_overlaps
+                .get(&(from, edge.target))
+                .copied()
+                .unwrap_or(u32::MAX as usize)
+        } else {
+            edge.overlap as usize
+        }
+    }
+
+    pub(crate) fn append_arc(&mut self, from: usize, to: usize, overlap: usize) {
+        let (from, to) = self.handles(from, to);
+        let overlap = self.pack_overlap(from, to, overlap);
+        self.successors[from as usize].edges.push(Edge {
+            target: to,
+            overlap,
+        });
+        self.pending = true;
+    }
+
+    pub(crate) fn finish_build(&mut self) {
+        if !self.pending {
+            return;
+        }
+        for successors in &mut self.successors {
+            successors.finish();
+        }
+        self.pending = false;
+        self.asymmetric_incoming.clear();
+        for (from, successors) in self.successors.iter().enumerate() {
+            for edge in &successors.edges {
+                let to = edge.target as usize;
+                if self.successors[to ^ 1].find((from ^ 1) as u32).is_none() {
+                    self.asymmetric_incoming
+                        .entry(edge.target)
+                        .or_default()
+                        .insert(from as u32);
+                }
+            }
+        }
+    }
+
+    fn remove_exception(&mut self, from: u32, to: u32) {
+        if let Some(sources) = self.asymmetric_incoming.get_mut(&to) {
+            sources.remove(&from);
+            if sources.is_empty() {
+                self.asymmetric_incoming.remove(&to);
+            }
+        }
+    }
+
+    fn track_pair(&mut self, from: u32, to: u32) {
+        let present = self.successors[from as usize].find(to).is_some();
+        let reverse_present = self.successors[(to ^ 1) as usize].find(from ^ 1).is_some();
+        self.remove_exception(from, to);
+        self.remove_exception(to ^ 1, from ^ 1);
+        if present && !reverse_present {
+            self.asymmetric_incoming.entry(to).or_default().insert(from);
+        } else if reverse_present && !present {
+            self.asymmetric_incoming
+                .entry(from ^ 1)
+                .or_default()
+                .insert(to ^ 1);
+        }
+    }
+
+    pub(crate) fn set_pair(&mut self, from: usize, to: usize, overlap: usize) {
+        self.finish_build();
+        let (from, to) = self.handles(from, to);
+        let forward_overlap = self.pack_overlap(from, to, overlap);
+        let reverse_overlap = self.pack_overlap(to ^ 1, from ^ 1, overlap);
+        self.successors[from as usize].set(to, forward_overlap);
+        self.successors[(to ^ 1) as usize].set(from ^ 1, reverse_overlap);
+        self.remove_exception(from, to);
+        self.remove_exception(to ^ 1, from ^ 1);
+    }
+
+    pub(crate) fn overlap(&self, from: usize, to: usize) -> Option<usize> {
+        debug_assert!(!self.pending, "finish bulk adjacency before querying");
+        let successors = self.successors.get(from)?;
+        let to = u32::try_from(to).ok()?;
+        successors
+            .find(to)
+            .map(|slot| self.unpack_overlap(from as u32, successors.edges[slot]))
+    }
+
+    pub(crate) fn outgoing(&self, from: usize) -> impl Iterator<Item = usize> + '_ {
+        debug_assert!(!self.pending, "finish bulk adjacency before querying");
+        self.successors
+            .get(from)
+            .into_iter()
+            .flat_map(|successors| successors.edges.iter().map(|edge| edge.target as usize))
+    }
+
+    pub(crate) fn edges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        debug_assert!(!self.pending, "finish bulk adjacency before querying");
+        self.successors
+            .iter()
+            .enumerate()
+            .flat_map(move |(from, successors)| {
+                successors.edges.iter().map(move |&edge| {
+                    (
+                        from,
+                        edge.target as usize,
+                        self.unpack_overlap(from as u32, edge),
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn remove_arc(&mut self, from: usize, to: usize) {
+        self.finish_build();
+        let (from, to) = self.handles(from, to);
+        if self.successors[from as usize].remove(to) {
+            self.large_overlaps.remove(&(from, to));
+            self.track_pair(from, to);
+        }
+    }
+
+    pub(crate) fn clear_outgoing(&mut self, from: usize) {
+        self.finish_build();
+        let removed = std::mem::take(&mut self.successors[from]);
+        for edge in removed.edges {
+            self.large_overlaps.remove(&(from as u32, edge.target));
+            self.track_pair(from as u32, edge.target);
+        }
+    }
+
+    pub(crate) fn remove_unitig(&mut self, id: usize) {
+        self.finish_build();
+        let first = id.checked_mul(2).expect("unitig handle overflow");
+        assert!(first + 1 < self.successors.len());
+        // Each ordinary incoming arc is the RC of an outgoing arc on the other
+        // orientation. Exceptions cover every incoming arc whose RC is absent.
+        // Collect both sides before mutation, including self links; removing an
+        // already removed duplicate is harmless and avoids a global sort/set.
+        let mut removed = Vec::new();
+        for from in [first, first + 1] {
+            for edge in &self.successors[from].edges {
+                removed.push((from, edge.target as usize));
+                removed.push(((edge.target as usize) ^ 1, from ^ 1));
+            }
+            if let Some(sources) = self.asymmetric_incoming.get(&(from as u32)) {
+                removed.extend(sources.iter().map(|&source| (source as usize, from)));
+            }
+        }
+        for (from, to) in removed {
+            self.remove_arc(from, to);
+        }
+        // Release each dead node's buffers rather than retaining every former
+        // high-degree allocation throughout progressive compaction.
+        self.successors[first] = Successors::default();
+        self.successors[first + 1] = Successors::default();
+        debug_assert!(!self.asymmetric_incoming.contains_key(&(first as u32)));
+        debug_assert!(!self.asymmetric_incoming.contains_key(&((first + 1) as u32)));
+    }
+}

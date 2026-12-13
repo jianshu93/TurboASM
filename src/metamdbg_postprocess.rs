@@ -9,6 +9,7 @@ use crate::store::ReadStore;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Exact mapper spelling after pre-base processing, including any retained
@@ -39,7 +40,7 @@ pub struct PostprocessConfig {
 pub struct InitialRepeatData {
     pub k: usize,
     pub unitigs: Vec<Vec<u64>>,
-    pub key_abundances: HashMap<Vec<u64>, u32>,
+    pub key_abundances: crate::metamdbg_keys::KeyTable,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -81,13 +82,16 @@ fn exported(contig: &MetaContig, original_path: usize) -> PreparedContig {
 }
 
 fn slice(contig: &PreparedContig, start: usize, end: usize) -> PreparedContig {
-    let mut out = contig.clone();
-    out.tokens = contig.tokens[start..end].to_vec();
-    out.minimizer_start += start;
-    out.minimizer_end = out.minimizer_start + out.tokens.len();
-    out.extend_left &= start == 0;
-    out.extend_right &= end == contig.tokens.len();
-    out
+    PreparedContig {
+        tokens: contig.tokens[start..end].to_vec(),
+        circular: contig.circular,
+        original_path: contig.original_path,
+        minimizer_start: contig.minimizer_start + start,
+        minimizer_end: contig.minimizer_start + end,
+        source_k: contig.source_k,
+        extend_left: contig.extend_left && start == 0,
+        extend_right: contig.extend_right && end == contig.tokens.len(),
+    }
 }
 
 fn pair(a: u64, b: u64) -> ((u64, u64), bool) {
@@ -503,6 +507,34 @@ pub fn remove_repeats(
     placements: &[ReadPlacement],
     density: f64,
 ) -> Vec<PreparedContig> {
+    remove_repeats_impl(
+        contigs.par_iter().map(Cow::Borrowed).enumerate(),
+        initial,
+        placements,
+        density,
+    )
+}
+
+fn remove_repeats_owned(
+    contigs: Vec<PreparedContig>,
+    initial: &InitialRepeatData,
+    placements: &[ReadPlacement],
+    density: f64,
+) -> Vec<PreparedContig> {
+    remove_repeats_impl(
+        contigs.into_par_iter().map(Cow::Owned).enumerate(),
+        initial,
+        placements,
+        density,
+    )
+}
+
+fn remove_repeats_impl<'a>(
+    contigs: impl IndexedParallelIterator<Item = (usize, Cow<'a, PreparedContig>)>,
+    initial: &InitialRepeatData,
+    placements: &[ReadPlacement],
+    density: f64,
+) -> Vec<PreparedContig> {
     assert!(initial.k > 0 && density > 0.0);
     let mut unitig_index = HashMap::new();
     for (id, tokens) in initial.unitigs.iter().enumerate() {
@@ -515,18 +547,16 @@ pub fn remove_repeats(
         by_contig.entry(p.contig_id).or_default().push(p);
     }
     let result: Vec<Vec<_>> = contigs
-        .par_iter()
-        .enumerate()
         .map(|(id, c)| {
             if c.circular {
-                return vec![c.clone()];
+                return vec![c.into_owned()];
             }
-            let fragments = fragment_contig(c, initial, &unitig_index);
+            let fragments = fragment_contig(&c, initial, &unitig_index);
             let Some(reads) = by_contig.get(&id).filter(|r| !r.is_empty()) else {
-                return vec![c.clone()];
+                return vec![c.into_owned()];
             };
             if fragments.is_empty() {
-                return vec![c.clone()];
+                return vec![c.into_owned()];
             }
             let bridging = bridges(&fragments, reads);
             let mut paths = Vec::new();
@@ -572,25 +602,39 @@ pub fn remove_repeats(
                     }
                 }
             }
-            let mut parts = Vec::new();
+            let mut ranges = Vec::new();
             let mut start = 0;
             for i in 1..=fragments.len() {
                 if i == fragments.len() || labels[i] != labels[i - 1] {
                     let end = fragments[i - 1].end + initial.k;
-                    parts.push(slice(c, start, end));
+                    ranges.push((start, end));
                     if i < fragments.len() {
                         start = fragments[i].start;
                     }
                 }
             }
-            if parts.len() > 1 {
-                for p in &mut parts {
-                    p.circular = false;
-                }
+            if ranges.as_slice() == [(0, c.tokens.len())] {
+                // The unsplit spelling is already owned by the production
+                // path. Preserve slice's metadata normalization without a
+                // second complete token vector.
+                let mut unchanged = c.into_owned();
+                unchanged.minimizer_end = unchanged.minimizer_start + unchanged.tokens.len();
+                return vec![unchanged];
             }
-            parts
+            let split = ranges.len() > 1;
+            ranges
+                .into_iter()
+                .map(|(start, end)| {
+                    let mut part = slice(&c, start, end);
+                    if split {
+                        part.circular = false;
+                    }
+                    part
+                })
+                .collect()
         })
         .collect();
+    drop((unitig_index, by_contig));
     result.into_iter().flatten().collect()
 }
 
@@ -619,6 +663,7 @@ pub fn prepare(
     // do not replace its self-border rule with source-cycle normalization.
     let trimmed = remove_overlaps(&merged, initial.k - 2);
     stats.overlap_removed_contigs = merged.len() - trimmed.len();
+    drop(merged);
     stats.overlap_trimmed_contigs = trimmed
         .iter()
         .filter(|c| {
@@ -644,8 +689,10 @@ pub fn prepare(
             density: config.density,
         },
     )?;
-    let result = remove_repeats(&trimmed, initial, &placements, config.density);
-    stats.repeat_split_contigs = result.len().saturating_sub(trimmed.len());
+    let trimmed_count = trimmed.len();
+    let result = remove_repeats_owned(trimmed, initial, &placements, config.density);
+    drop(placements);
+    stats.repeat_split_contigs = result.len().saturating_sub(trimmed_count);
     stats.output_contigs = result.len();
     Ok(PostprocessResult {
         contigs: result,

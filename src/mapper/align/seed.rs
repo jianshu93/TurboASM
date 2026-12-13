@@ -229,6 +229,12 @@ impl SeedScratch {
             heap: Vec::new(),
         }
     }
+
+    /// A one-query session has no future seed collection to reuse these for.
+    /// Replace the owners so their capacities end before extension starts.
+    pub(super) fn release_allocations(&mut self) {
+        *self = Self::new();
+    }
 }
 
 /// Common seed collection + filtering logic shared by both heap and non-heap paths.

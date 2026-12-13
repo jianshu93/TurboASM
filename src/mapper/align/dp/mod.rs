@@ -18,6 +18,11 @@ mod lw;
 mod single;
 mod splice;
 
+/// Release only this worker's idle mapper matrix; active alignments are untouched.
+pub(crate) fn release_current_thread_scratch() {
+    common::release_current_thread_scratch();
+}
+
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Per-process cap on SIMD width.
@@ -51,25 +56,26 @@ pub fn set_simd_cap(cap: SimdCap) {
     SIMD_CAP.store(cap as u8, Ordering::Relaxed);
 }
 
-/// Per-process cap (bytes) on the size of a DP scratch buffer that the thread-local
+/// Process-wide setting for the per-worker cap (bytes) on a DP scratch buffer that the thread-local
 /// `DP_MEM_CACHE` retains between alignments. `usize::MAX` is a sentinel for "not yet
-/// resolved": on first use it is initialized from `RAMMAP_DP_CACHE_CAP_MB` (megabytes)
+/// resolved": on first use it is initialized from `RAMMAP_DP_CACHE_CAP_MB` (MiB)
 /// or [`DEFAULT_DP_CACHE_CAP_MB`]. [`set_dp_cache_cap_mb`] overrides it at runtime.
 static DP_CACHE_CAP_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Default per-thread DP cache retention cap, in megabytes, when neither
+/// Default per-thread DP cache retention cap, in MiB, when neither
 /// [`set_dp_cache_cap_mb`] nor `RAMMAP_DP_CACHE_CAP_MB` is set.
-pub const DEFAULT_DP_CACHE_CAP_MB: usize = 128;
+pub const DEFAULT_DP_CACHE_CAP_MB: usize = 16;
 
 /// Pass to [`set_dp_cache_cap_mb`] (or set `RAMMAP_DP_CACHE_CAP_MB=0`) to disable the
 /// cap entirely, restoring the original unbounded high-water-mark caching behavior —
 /// each thread retains its largest-ever DP buffer for the lifetime of the run.
 pub const DP_CACHE_UNBOUNDED: usize = 0;
 
-/// Set the per-process cap, in megabytes, on the DP scratch buffer that each worker
+/// Set the process-wide per-worker cap, in MiB, on the DP scratch buffer that each worker
 /// thread's `DP_MEM_CACHE` retains between alignments. Buffers larger than the cap are
-/// freed back to the OS on drop instead of cached, bounding peak RSS at high thread
-/// counts (the minimap2 `cap_kalloc` analog). Pass [`DP_CACHE_UNBOUNDED`] (`0`) to
+/// returned to the allocator on drop instead of cached. Active alignments are
+/// unaffected, and allocator deallocation does not guarantee an immediate RSS
+/// decrease. Pass [`DP_CACHE_UNBOUNDED`] (`0`) to
 /// disable the cap entirely, restoring unbounded high-water-mark caching.
 ///
 /// Overrides both the [`DEFAULT_DP_CACHE_CAP_MB`] default and the `RAMMAP_DP_CACHE_CAP_MB`

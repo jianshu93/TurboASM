@@ -318,6 +318,22 @@ impl ChainingBuffers {
             soa_scores_buf: Vec::new(),
         }
     }
+
+    fn release_allocations(&mut self) {
+        // Do not use new()/default(): those reserve buffers for a later query.
+        *self = Self {
+            predecessors: Vec::new(),
+            scores: Vec::new(),
+            peak_scores: Vec::new(),
+            visited: Vec::new(),
+            bt_candidates: Vec::new(),
+            soa_ref_pos: Vec::new(),
+            soa_query_pos: Vec::new(),
+            soa_query_span: Vec::new(),
+            soa_ref_id_strand: Vec::new(),
+            soa_scores_buf: Vec::new(),
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +472,17 @@ impl MapContext {
             mini_pos: Vec::with_capacity(1024),
             seed_scratch: crate::mapper::align::seed::SeedScratch::new(),
         }
+    }
+
+    /// Seeding/chaining outputs own their registers and squeezed anchors.
+    /// Ephemeral sessions can end this scratch before alignment allocations;
+    /// explicit reusable sessions keep their existing retention behavior.
+    pub(super) fn release_completed_frontend(&mut self) {
+        self.anchors = Vec::new();
+        self.minimizers = Vec::new();
+        self.mini_pos = Vec::new();
+        self.chain_bufs.release_allocations();
+        self.seed_scratch.release_allocations();
     }
 }
 

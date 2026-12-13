@@ -5,6 +5,7 @@
 //! schedule, and reverse-cutoff ANY-member output selection. The optional
 //! upstream final repeat solver is outside this default-mode port.
 use crate::metamdbg::UnitigGraph;
+use crate::metamdbg_keys::PackedTokens;
 
 use anyhow::{Result, ensure};
 use petgraph::Direction::{Incoming, Outgoing};
@@ -30,7 +31,7 @@ impl Default for SimplifyConfig {
 #[derive(Clone, Debug)]
 pub struct SelectedUnitig {
     /// Native linear spelling, INCLUDING closing k-1 context for circles.
-    pub tokens: Vec<u64>,
+    pub tokens: PackedTokens,
     pub abundance: f64,
     pub circular: bool,
     pub members: Vec<usize>,
@@ -971,14 +972,14 @@ fn write_snapshot(
         {
             continue;
         }
-        let tokens = graph.oriented_tokens(graph.native_output_handle(id));
+        let tokens = graph.oriented_token_view(graph.native_output_handle(id));
         let members = graph.native_output_members(id);
         writer.write_all(&(tokens.len() as u64).to_le_bytes())?;
         writer.write_all(&(members.len() as u64).to_le_bytes())?;
         writer.write_all(&(graph.nb_minimizers(id) as u64).to_le_bytes())?;
         writer.write_all(&abundance.to_le_bytes())?;
         writer.write_all(&[u8::from(graph.is_circular(id))])?;
-        for value in &tokens {
+        for value in tokens.iter() {
             writer.write_all(&value.to_le_bytes())?;
         }
         for value in &members {
@@ -1006,7 +1007,7 @@ fn read_selected(reader: &mut impl Read) -> Result<SelectedUnitig> {
     let mut circular = [0];
     reader.read_exact(&mut circular)?;
     ensure!(circular[0] <= 1, "invalid saved native circularity");
-    let mut tokens = Vec::with_capacity(token_count);
+    let mut tokens = PackedTokens::with_capacity(token_count, 4);
     for _ in 0..token_count {
         tokens.push(read_u64(reader)?);
     }
@@ -1057,19 +1058,39 @@ pub fn progressive_select_in(
     progressive_select_observed(base, config, scratch, |_, _| Ok(()))
 }
 
+/// Production path consumes the raw graph. Its backup lives on disk in the
+/// caller, so no second graph or exact-key table overlaps active cleaning.
+pub fn progressive_select_owned_in(
+    graph: UnitigGraph,
+    config: &SimplifyConfig,
+    scratch: &Path,
+) -> Result<SimplifyResult> {
+    progressive_select_owned_observed(graph, config, scratch, |_, _| Ok(()))
+}
+
 /// Borrow each native cutoff state for parity instrumentation. The production
 /// entry point supplies a no-op observer and retains no additional graph copy.
 pub fn progressive_select_observed(
     base: &UnitigGraph,
     config: &SimplifyConfig,
     scratch: &Path,
+    observer: impl FnMut(f32, &UnitigGraph) -> Result<()>,
+) -> Result<SimplifyResult> {
+    // Compatibility/parity callers explicitly borrow a graph they retain.
+    // The production engine uses the consuming entry point above.
+    progressive_select_owned_observed(base.clone(), config, scratch, observer)
+}
+
+pub fn progressive_select_owned_observed(
+    mut graph: UnitigGraph,
+    config: &SimplifyConfig,
+    scratch: &Path,
     mut observer: impl FnMut(f32, &UnitigGraph) -> Result<()>,
 ) -> Result<SimplifyResult> {
     ensure!(
-        base.k >= 2 && base.spacing.is_finite() && base.spacing > 0.0,
+        graph.k >= 2 && graph.spacing.is_finite() && graph.spacing > 0.0,
         "invalid unitig graph geometry"
     );
-    let mut graph = base.clone();
     graph.reset_members();
     let maximum = graph
         .alive_ids()
@@ -1097,6 +1118,10 @@ pub fn progressive_select_observed(
             break;
         }
     }
+    // The cleaned topology has no remaining consumers. Saved paths are
+    // reloaded independently; avoid keeping both complete generations alive.
+    drop(graph);
+    drop(seen_cutoffs);
     result.cutoffs = snapshots.iter().map(|s| s.cutoff as f64).collect();
     snapshot_writer.flush()?;
     let snapshot_file = snapshot_writer

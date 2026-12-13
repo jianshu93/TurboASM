@@ -697,7 +697,7 @@ fn decode_key_partition(path: &Path, k: usize, token_bytes: usize) -> Result<Vec
     Ok(keys)
 }
 
-/// Dense records retain u64 in memory and use checked native-width disk words.
+/// Full-width dense records, also used for the u64 endpoint hash/handle pairs.
 pub(crate) fn load_array_key_partition<const K: usize>(path: &Path) -> Result<Vec<[u64; K]>> {
     decode_array_key_partition(path, 8)
 }
@@ -710,6 +710,38 @@ pub(crate) fn load_array_key_partition_with_token_bytes<const K: usize>(
         return load_array_key_partition(path);
     }
     decode_array_key_partition(path, token_bytes)
+}
+
+/// Keep native/windowed four-byte occurrence words narrow through sorting.
+/// The full-width loader remains separate for real 64-bit tokens/endpoints.
+pub(crate) fn load_narrow_array_key_partition<const K: usize>(
+    path: &Path,
+) -> Result<Vec<[u32; K]>> {
+    ensure!(K > 0, "invalid narrow k-min-mer partition width");
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let size = file.metadata()?.len();
+    let record_bytes = K.checked_mul(4).context("k-min-mer record size overflow")?;
+    ensure!(
+        size % record_bytes as u64 == 0,
+        "truncated k-min-mer partition {}",
+        path.display()
+    );
+    let records = usize::try_from(size / record_bytes as u64)?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(records)?;
+    let mut reader = BufReader::new(file);
+    let mut bytes = vec![0u8; record_bytes];
+    for _ in 0..records {
+        reader.read_exact(&mut bytes)?;
+        keys.push(std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[4 * i..4 * (i + 1)].try_into().unwrap())
+        }));
+    }
+    Ok(keys)
 }
 
 fn decode_array_key_partition<const K: usize>(

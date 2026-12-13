@@ -6,11 +6,14 @@ pub mod graph;
 pub mod io;
 pub mod mapper;
 pub mod metamdbg;
+mod metamdbg_adjacency;
 pub mod metamdbg_basespace;
 pub mod metamdbg_chainer;
 pub mod metamdbg_correction;
 pub mod metamdbg_finalize;
 pub mod metamdbg_graph_reads;
+mod metamdbg_initial;
+pub mod metamdbg_keys;
 pub mod metamdbg_polish;
 pub mod metamdbg_postprocess;
 pub mod metamdbg_simplify;
@@ -29,3 +32,5 @@ pub mod strand;
 pub mod threading;
 
 pub mod windowed_graph_reads;
+
+pub(crate) mod sequence_spool;

@@ -34,6 +34,12 @@ pub struct AssemblyConfig {
     pub threads: usize,
     /// Budget for base-space partitions; the solid graph remains resident.
     pub memory_gb: usize,
+    /// Estimated concurrent final-mask query memory in MiB; zero selects automatically.
+    #[serde(default)]
+    pub mask_memory_mb: usize,
+    /// Estimated concurrent circular-overlap memory in MiB; zero selects automatically.
+    #[serde(default)]
+    pub circular_memory_mb: usize,
     /// Parent directory for temporary packed reads and graph partitions.
     pub temp_dir: Option<PathBuf>,
     /// Maximum bytes in a streamed minimizer-read batch (one read must fit).
@@ -355,6 +361,8 @@ fn validate_retained_graph_config(
         "out_dir",
         "threads",
         "memory_gb",
+        "mask_memory_mb",
+        "circular_memory_mb",
         "temp_dir",
         "batch_bases",
         "partitions",
@@ -521,12 +529,18 @@ fn assemble_graph(
     let mut iterations = Vec::new();
     for k in c.k_min..=last_k {
         let begin = Instant::now();
-        let pass = engine.advance_observed(source, k, scratch, |phase, _, support| {
-            if k == initial_k && phase == "raw_unitigs" {
-                write_initial_abundances(&scratch.join("initial-repeat-keys.bin"), k, support)?;
-            }
-            Ok(())
-        })?;
+        let pass = engine.advance_observed_with_exports(
+            source,
+            k,
+            scratch,
+            k == initial_k || c.keep_intermediates,
+            |phase, _, support| {
+                if k == initial_k && phase == "raw_unitigs" {
+                    write_initial_abundances(&scratch.join("initial-repeat-keys.bin"), k, support)?;
+                }
+                Ok(())
+            },
+        )?;
         if k == initial_k {
             write_initial_unitigs(&scratch.join("initial-repeat-unitigs.bin"), &pass.contigs)?;
         }
@@ -560,7 +574,7 @@ fn assemble_graph(
             cumulative_archived_contigs: pass.archived_contigs,
         });
     }
-    let (contigs, links) = engine.finish_with_links();
+    let (contigs, links) = engine.into_contigs_with_links();
     ensure!(
         !contigs.is_empty(),
         "native graph selection produced no contigs; check read depth, density, and input quality"
@@ -575,17 +589,21 @@ fn assemble_graph(
 
 // Spool the initial first+1 lookup to avoid retaining a second graph-sized key
 // HashMap throughout all later multiplex passes. These are local scratch files.
-fn write_initial_abundances(path: &Path, k: usize, values: &HashMap<Vec<u64>, u32>) -> Result<()> {
+fn write_initial_abundances(
+    path: &Path,
+    k: usize,
+    values: &crate::metamdbg_keys::KeyTable,
+) -> Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     out.write_all(b"TASMIRK1")?;
     out.write_all(&(k as u64).to_le_bytes())?;
     out.write_all(&(values.len() as u64).to_le_bytes())?;
-    for (key, abundance) in values {
+    for (key, abundance) in values.iter() {
         ensure!(
             key.len() == k,
             "initial repeat key length differs from source k"
         );
-        for token in key {
+        for token in key.iter() {
             out.write_all(&token.to_le_bytes())?;
         }
         out.write_all(&abundance.to_le_bytes())?;
@@ -619,7 +637,7 @@ fn load_initial_repeat_data(scratch: &Path) -> Result<InitialRepeatData> {
     ensure!(&magic == b"TASMIRK1", "invalid initial repeat key header");
     let k = usize::try_from(read_u64(&mut input)?)?;
     let count = usize::try_from(read_u64(&mut input)?)?;
-    let mut key_abundances = HashMap::with_capacity(count);
+    let mut key_abundances = crate::metamdbg_keys::KeyTable::with_capacity(k, 4, count);
     for _ in 0..count {
         let key = (0..k)
             .map(|_| read_u64(&mut input))
@@ -644,6 +662,7 @@ fn load_initial_repeat_data(scratch: &Path) -> Result<InitialRepeatData> {
                 .collect::<Result<Vec<_>>>()?,
         );
     }
+    key_abundances.rebind_paths(unitigs.iter().map(Vec::as_slice));
     Ok(InitialRepeatData {
         k,
         unitigs,
@@ -930,6 +949,14 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         },
     )?;
     drop(initial);
+    // Reconstruction needs the prepared spellings. Original graph paths are
+    // now provenance-only: retain their thin metadata, not another token set.
+    let original_paths: Vec<_> = graph
+        .contigs
+        .iter()
+        .map(|path| (path.tokens.len(), path.circular, path.source_k))
+        .collect();
+    drop(graph.contigs);
     if c.keep_intermediates {
         write_json(
             &c.out_dir.join("prepared_minimizer_contigs.json"),
@@ -947,13 +974,15 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         density: sketch_config(c).effective_density(),
     };
     let plan_started = Instant::now();
-    let plan = metamdbg_basespace::prepare_reconstruction(&prepared.contigs, &store, &base_config)?;
+    let mut plan =
+        metamdbg_basespace::prepare_reconstruction(&prepared.contigs, &store, &base_config)?;
     let mut reconstruction_seconds = plan_started.elapsed().as_secs_f64();
     let mut polish_seconds = 0.0;
     let mut read_load_seconds = 0.0;
     let post_assembly_polish = !c.nanopore || c.polish;
     let mut polishing = post_assembly_polish.then(crate::metamdbg_polish::PolishStats::default);
     let mut base_stats = plan.stats();
+    let mut completed_sequences = crate::sequence_spool::SequenceSpool::new(&scratch)?;
     let mut all_pieces = Vec::new();
     let mut used_ids = std::collections::BTreeSet::new();
     let partition_count = plan.partitions.len();
@@ -992,18 +1021,17 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         read_ids.sort_unstable();
         read_ids.dedup();
         let load_started = Instant::now();
-        let outcomes = store.with_partition_cache(&read_ids, |cached| {
+        let reconstructed = store.with_partition_cache(&read_ids, |cached| {
             read_load_seconds += load_started.elapsed().as_secs_f64();
-            // Membership and both polishing passes remain per original cohort.
-            // Only immutable source reads are shared by concurrent cohort jobs.
+            // End the reconstruction read-cache scope before any polishing
+            // index or donor panel is built. Cohort membership is unchanged.
             Ok(wave
                 .par_iter()
                 .enumerate()
                 .map(|(offset, _)| -> Result<CohortOutcome> {
                     let partition_id = first_partition + offset;
-                    let cohort_started = Instant::now();
                     let started = Instant::now();
-                    let mut batch = metamdbg_basespace::reconstruct_prepared_partition(
+                    let batch = metamdbg_basespace::reconstruct_prepared_partition(
                         &prepared.contigs,
                         &plan,
                         partition_id,
@@ -1019,38 +1047,43 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
                         .iter()
                         .flat_map(|piece| piece.read_path.iter().copied())
                         .collect();
-                    let mut polish_seconds = 0.0;
-                    let polishing = if post_assembly_polish {
-                        let started = Instant::now();
-                        let part = crate::metamdbg_polish::polish(
-                            &mut batch.pieces,
-                            cached,
-                            &batch.recruitments,
-                            &batch.partitions,
-                            &crate::metamdbg_polish::PolishConfig {
-                                memory_gb: c.memory_gb,
-                                batch_bases: c.batch_bases,
-                                nanopore: c.nanopore,
-                                min_contig_length: c.min_contig_length,
-                            },
-                            &scratch,
-                        )?;
-                        polish_seconds = started.elapsed().as_secs_f64();
-                        Some(part)
-                    } else {
-                        None
-                    };
                     Ok(CohortOutcome {
                         batch,
                         used_ids,
-                        polishing,
+                        polishing: None,
                         reconstruction_seconds,
-                        polish_seconds,
-                        wall_seconds: cohort_started.elapsed().as_secs_f64(),
+                        polish_seconds: 0.0,
+                        wall_seconds: reconstruction_seconds,
                     })
                 })
                 .collect::<Vec<Result<_>>>())
         })?;
+        drop(read_ids);
+        let outcomes: Vec<Result<_>> = reconstructed
+            .into_par_iter()
+            .map(|outcome| -> Result<CohortOutcome> {
+                let mut outcome = outcome?;
+                if post_assembly_polish {
+                    let started = Instant::now();
+                    outcome.polishing = Some(crate::metamdbg_polish::polish(
+                        &mut outcome.batch.pieces,
+                        &store,
+                        &outcome.batch.recruitments,
+                        &outcome.batch.partitions,
+                        &crate::metamdbg_polish::PolishConfig {
+                            memory_gb: c.memory_gb,
+                            batch_bases: c.batch_bases,
+                            nanopore: c.nanopore,
+                            min_contig_length: c.min_contig_length,
+                        },
+                        &scratch,
+                    )?);
+                    outcome.polish_seconds = started.elapsed().as_secs_f64();
+                    outcome.wall_seconds += outcome.polish_seconds;
+                }
+                Ok(outcome)
+            })
+            .collect();
         // Indexed collection and serial commit preserve the original cohort,
         // target and path-piece order regardless of task completion order.
         for (offset, outcome) in outcomes.into_iter().enumerate() {
@@ -1063,7 +1096,13 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
             if let (Some(total), Some(part)) = (&mut polishing, outcome.polishing) {
                 total.add_partition(&part);
             }
-            all_pieces.extend(outcome.batch.pieces);
+            for mut piece in outcome.batch.pieces {
+                // Completed cohorts must not accumulate ASCII DNA while later
+                // cohorts hold source reads, mapper indexes and donor windows.
+                let span = completed_sequences.push(&piece.contig.sequence)?;
+                piece.contig.sequence = Vec::new();
+                all_pieces.push((piece, span));
+            }
             log::debug!(
                 "Read partition {}/{} completed in {:.3}s; wave source cohort released",
                 partition_id + 1,
@@ -1079,13 +1118,17 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
             }
         }
     }
-    metamdbg_basespace::restore_global_piece_order(&mut all_pieces);
-    let basespace = metamdbg_basespace::BaseSpaceResult {
-        pieces: all_pieces,
-        stats: base_stats,
-        recruitments: plan.recruitments,
-        partitions: Vec::new(),
-    };
+    // Recruitment orientations are the only remaining plan input. Release
+    // partition and placement-index arrays before restoring completed DNA.
+    let recruitments = std::mem::take(&mut plan.recruitments);
+    drop(plan);
+    rayon::broadcast(|_| {
+        crate::mapper::align::dp::release_current_thread_scratch();
+        crate::poa::align::release_current_thread_scratch();
+    });
+    // Stable sort preserves each target's original path-piece order, exactly
+    // as restore_global_piece_order did before DNA was spooled.
+    all_pieces.sort_by_key(|(piece, _)| piece.mapper_contig);
     stage_seconds.insert(
         "native_whole_read_reconstruction".into(),
         reconstruction_seconds,
@@ -1099,10 +1142,10 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
     );
     info!(
         "Reconstruction: {} pieces / {} bases; {} split graph contigs; {} unreconstructed graph contigs",
-        basespace.stats.output_contigs,
-        basespace.stats.output_bases,
-        basespace.stats.split_contigs,
-        basespace.stats.unreconstructed_contigs
+        base_stats.output_contigs,
+        base_stats.output_bases,
+        base_stats.split_contigs,
+        base_stats.unreconstructed_contigs
     );
     log::debug!(
         "Read-partition times: {:.3}s wave loading, {:.3}s reconstruction and {:.3}s polishing (cohort wall-time sums may overlap; combined stage records elapsed wall time)",
@@ -1110,8 +1153,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         reconstruction_seconds,
         polish_seconds
     );
-    let used_read_records: Vec<_> = basespace
-        .recruitments
+    let used_read_records: Vec<_> = recruitments
         .iter()
         .filter(|placement| used_ids.contains(&placement.read_id))
         .map(|placement| UsedRead {
@@ -1141,17 +1183,18 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
     } else {
         info!("Postassembly nanopore polishing disabled; enable with --polish");
     }
-    drop(basespace.recruitments);
-    drop(basespace.partitions);
+    drop(recruitments);
     let mut contigs = Vec::new();
     let mut fragments = Vec::new();
     let mut piece_paths = Vec::new();
-    for mut piece in basespace.pieces {
-        if piece.contig.sequence.len() < c.min_contig_length {
+    for (mut piece, span) in all_pieces {
+        if span.bases < c.min_contig_length {
             continue;
         }
+        piece.contig.sequence = completed_sequences.read(span)?;
         piece.contig.id = format!("contig_{:06}", contigs.len() + 1);
-        let original = &graph.contigs[piece.original_path];
+        let (original_tokens, original_circular, original_source_k) =
+            original_paths[piece.original_path];
         let target = &prepared.contigs[piece.mapper_contig];
         let local_start = piece
             .minimizer_start
@@ -1172,13 +1215,13 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
             original_path: piece.original_path,
             source_token_start: piece.minimizer_start,
             source_token_end: piece.minimizer_end,
-            source_path_tokens: original.tokens.len()
-                + if original.circular {
-                    original.source_k
+            source_path_tokens: original_tokens
+                + if original_circular {
+                    original_source_k
                 } else {
                     0
                 },
-            original_circular: original.circular,
+            original_circular,
             circular: piece.contig.circular,
             retained_left_dna_endpoint: piece.retained_left_dna_endpoint,
             retained_right_dna_endpoint: piece.retained_right_dna_endpoint,
@@ -1186,7 +1229,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         piece_paths.push(NativePiecePath {
             contig: piece.contig.id.clone(),
             original_path: piece.original_path,
-            source_k: original.source_k,
+            source_k: original_source_k,
             source_token_start: piece.minimizer_start,
             source_token_end: piece.minimizer_end,
             circular: piece.contig.circular,
@@ -1203,6 +1246,9 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         !contigs.is_empty(),
         "no reconstructed contigs passed the native source-support and minimum-length filters"
     );
+    drop(completed_sequences);
+    let original_path_count = original_paths.len();
+    drop(original_paths);
     drop(prepared.contigs);
     time = Instant::now();
     info!(
@@ -1221,20 +1267,20 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         contigs.len() == piece_paths.len(),
         "reconstructed contigs lost their graph-path provenance"
     );
-    let finalized = metamdbg_finalize::finalize(
-        &contigs,
+    let finalized = metamdbg_finalize::finalize_owned(
+        contigs,
         &used_read_records,
         &store,
         &FinalizeConfig {
             memory_gb: c.memory_gb,
+            mask_memory_mb: c.mask_memory_mb,
+            circular_memory_mb: c.circular_memory_mb,
             min_contig_length: c.min_contig_length,
             nanopore: c.nanopore,
             batch_bases: c.batch_bases,
         },
+        &scratch,
     )?;
-    // Shadowing this binding below would keep the entire pre-final DNA alive
-    // until function exit. Finalized contigs and removed intervals own their DNA.
-    drop(contigs);
     drop(used_read_records);
     write_json(
         &c.out_dir.join("native_finalization.json"),
@@ -1290,7 +1336,8 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         !contigs.is_empty(),
         "no contigs survived native final masking/used-read trimming"
     );
-    let path_links = remap_fragment_links(&graph.links, &final_fragments, graph.contigs.len());
+    let path_links = remap_fragment_links(&graph.links, &final_fragments, original_path_count);
+    drop(graph.links);
     let piece_paths = final_paths;
     record_stage(
         &mut stage_seconds,
@@ -1361,7 +1408,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         read_n50_native:input.read_n50,last_k,palindrome_purge_last_k:purge_last_k,
         read_correction,post_assembly_polish,filtered_reads:input.filtered_reads,filtered_bases:input.filtered_bases,
         sketch_minimizers:input.sketch_minimizers,graph_minimizers:graph.graph_minimizers,graph_reads:graph_read_stats,
-        iterations:graph.iterations,minimizer_postprocessing:prepared.stats,basespace:basespace.stats,polishing,native_finalization,
+        iterations:graph.iterations,minimizer_postprocessing:prepared.stats,basespace:base_stats,polishing,native_finalization,
         contigs:contigs.len(),primary_contigs:primary.len(),
         alternate_contigs:labels.iter().filter(|l|l.class==ContigClass::Alternate).count(),
         duplicate_contigs:labels.iter().filter(|l|l.class==ContigClass::Duplicate).count(),primary_bases:total,n50,
@@ -1370,7 +1417,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         packed_read_bytes,read_index_bytes,intermediate_directory:c.keep_intermediates.then_some(scratch),stage_seconds,
         engines:HashMap::from([
             ("sketch".into(),"SimdMinimizers 3.0 canonical ntHash window selection with super-window boundaries; packed k-mers and positions".into()),
-            ("graph".into(),"petgraph oriented unitigs; metaMDBG 62951a74 graph/multiplex policies".into()),
+            ("graph".into(),"compact endpoints and exact packed keys; indexed unitig adjacency; metaMDBG 62951a74 graph/multiplex policies".into()),
             ("mapping".into(),overlap::ENGINE.into()),
             ("basespace_overlap_sketch".into(),"native k15/w10 no-HPC; SIMD word enumeration with native hash/window ranking".into()),
             ("consensus".into(),"local POA, minipoa-rs 0.2.0-derived with native quality-edge window support".into()),

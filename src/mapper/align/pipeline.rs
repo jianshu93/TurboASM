@@ -1398,6 +1398,13 @@ pub struct ProcessedQuery {
     pub stats: AlignmentStats,
 }
 
+/// Retention policy is chosen internally by single-query versus reusable APIs.
+#[derive(Clone, Copy)]
+pub(crate) enum FrontendScratch {
+    Reuse,
+    ReleaseAfterMapping,
+}
+
 /// Core alignment pipeline: map → align → filter → MAPQ.
 /// Returns ProcessedQuery suitable for output formatting.
 // Preserve the established native mapping/DP argument contract.
@@ -1412,8 +1419,36 @@ pub fn process_query(
     junc_db: Option<&JunctionDb>,
     out: &OutputConfig,
 ) -> ProcessedQuery {
+    process_query_with_scratch_policy(
+        opt,
+        mi,
+        qname,
+        qseq,
+        ctx,
+        map_ctx,
+        junc_db,
+        out,
+        FrontendScratch::Reuse,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_query_with_scratch_policy(
+    opt: &MapOptions,
+    mi: &Index,
+    qname: &str,
+    qseq: &[u8],
+    ctx: &mut AlignmentContext,
+    map_ctx: &mut MapContext,
+    junc_db: Option<&JunctionDb>,
+    out: &OutputConfig,
+    scratch: FrontendScratch,
+) -> ProcessedQuery {
     // max_qlen check: skip mapping if query length exceeds limit
     if opt.filtering.max_qlen > 0 && qseq.len() > opt.filtering.max_qlen as usize {
+        if matches!(scratch, FrontendScratch::ReleaseAfterMapping) {
+            map_ctx.release_completed_frontend();
+        }
         return ProcessedQuery {
             results: vec![],
             mapqs: vec![],
@@ -1430,6 +1465,9 @@ pub fn process_query(
         stats,
         squeezed,
     };
+    if matches!(scratch, FrontendScratch::ReleaseAfterMapping) {
+        map_ctx.release_completed_frontend();
+    }
     process_query_core(opt, mi, qseq, ctx, map_ctx, junc_db, out, map_result)
 }
 

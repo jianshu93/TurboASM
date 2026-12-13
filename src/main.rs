@@ -55,6 +55,22 @@ fn command() -> Command {
                 .value_parser(value_parser!(usize)),
         )
         .arg(
+            Arg::new("mask-memory-mb")
+                .long("mask-memory-mb")
+                .help("Estimated concurrent final-mask query memory in MiB; 0 selects automatically")
+                .value_name("MIB")
+                .default_value("0")
+                .value_parser(value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("circular-memory-mb")
+                .long("circular-memory-mb")
+                .help("Estimated concurrent circular-overlap memory in MiB; 0 selects automatically")
+                .value_name("MIB")
+                .default_value("0")
+                .value_parser(value_parser!(usize)),
+        )
+        .arg(
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .help("Parent directory for temporary packed reads and graph partitions")
@@ -243,6 +259,8 @@ fn config_from_matches(m: &ArgMatches) -> AssemblyConfig {
             .copied()
             .unwrap_or_else(pipeline::available_threads),
         memory_gb: *m.get_one::<usize>("memory-gb").unwrap(),
+        mask_memory_mb: *m.get_one::<usize>("mask-memory-mb").unwrap(),
+        circular_memory_mb: *m.get_one::<usize>("circular-memory-mb").unwrap(),
         temp_dir: m.get_one::<PathBuf>("temp-dir").cloned(),
         batch_bases: *m.get_one::<usize>("batch-bases").unwrap(),
         partitions: *m.get_one::<usize>("partitions").unwrap(),

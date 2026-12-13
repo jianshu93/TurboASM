@@ -216,7 +216,6 @@ pub struct ReadStore {
 
 struct CachedPartitionRead {
     raw: Box<[u8]>,
-    quality: Option<Box<[u8]>>,
 }
 struct PartitionCacheScope<'a> {
     store: &'a mut ReadStore,
@@ -270,8 +269,8 @@ struct PreparedRead {
 }
 
 impl ReadStore {
-    /// Load one native donor cohort, retaining packed original DNA and decoded
-    /// original qualities through reconstruction and both polishing passes.
+    /// Load one native donor cohort, retaining packed original DNA only.
+    /// Qualities remain compressed on disk and are decoded only on demand.
     /// The exclusive scope clears the cache on return, error, or unwind.
     pub fn with_partition_cache<T>(
         &mut self,
@@ -292,17 +291,13 @@ impl ReadStore {
                     id,
                     CachedPartitionRead {
                         raw: self.read_raw_record(id)?,
-                        quality: self.qualities(id)?.map(Vec::into_boxed_slice),
                     },
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let bytes: usize = loaded
-            .iter()
-            .map(|(_, r)| r.raw.len() + r.quality.as_ref().map_or(0, |q| q.len()))
-            .sum();
+        let bytes: usize = loaded.iter().map(|(_, r)| r.raw.len()).sum();
         log::debug!(
-            "Loaded read partition: {} reads, {bytes} packed-DNA/name/quality bytes",
+            "Loaded read partition: {} reads, {bytes} packed-DNA/name bytes",
             loaded.len()
         );
         self.partition_cache = Some(loaded.into_iter().collect());
@@ -830,9 +825,6 @@ impl ReadStore {
     /// record has its own zlib stream; no cohort-sized decoded quality buffer.
     pub fn qualities(&self, id: usize) -> Result<Option<Vec<u8>>> {
         ensure!(id < self.len(), "source quality ID outside store");
-        if let Some(cached) = self.cached_partition_read(id)? {
-            return Ok(cached.quality.as_deref().map(<[u8]>::to_vec));
-        }
         let begin = self.quality_offsets[id];
         let size = usize::try_from(self.quality_offsets[id + 1] - begin)?;
         ensure!(size > 0, "empty quality sidecar record");

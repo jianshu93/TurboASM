@@ -16,7 +16,9 @@ assembles this smaller representation before reconstructing nucleotide contigs:
    a nominal density of 0.005.
 2. **Build the minimizer graph.** Consecutive groups of k′ minimizers form
    k-min-mers. Partitioned occurrence counting identifies graph support, and
-   nonbranching paths are compacted into unitigs. The initial k′ is 4.
+   compact endpoint records identify nonbranching paths before unitig links
+   are expanded. Exact keys share packed spellings, with collision-checked
+   fingerprints for lookup. The initial k′ is 4.
 3. **Clean and increase k′.** Progressive abundance filtering, tip removal and
    bubble simplification select unitig paths. Each subsequent integer k′ uses
    the preceding graph and inherited abundances. Short components are archived
@@ -24,29 +26,45 @@ assembles this smaller representation before reconstructing nucleotide contigs:
    minimizer density, or supplied with `--k-max`.
 4. **Reconstruct DNA.** Minimizer paths recruit original reads. Read overlaps
    determine nucleotide stitching and terminal reconstruction.
-5. **Polish contigs.** Read mapping and local partial-order alignment produce
-   two-pass consensus. HiFi polishing is enabled by default; Nanopore polishing
-   is enabled with `--polish`.
+5. **Polish contigs.** Read mapping, unit-edit alignment, and local partial-order
+   alignment produce two-pass consensus. Bit-vector scoring and checkpointed
+   traceback reduce alignment memory while retaining deterministic gap placement.
+   HiFi polishing is enabled by default; Nanopore polishing is enabled with `--polish`.
 6. **Classify related contigs.** TurboANI separately identifies duplicates and
    alternate contigs from ANI and aligned fractions. Its default screening
    floor is 97.5% identity with k=16; duplicate and alternate ANI thresholds are
    99.9% and 99.0%. `--skip-dedup` skips this final classification.
 
 The graph follows metaMDBG's compacted-unitig and multiplex evolution policies.
+Unitig links use compact adjacency with indexed repeat hubs and batched edge
+construction. Short successor lists remain contiguous in memory.
 Windowed SIMD anchor selection differs from metaMDBG's hash-threshold sampling,
 so identical assembly output is not implied by the shared graph algorithm.
 
-Build with Rust 1.99 or newer on the execution machine. SIMD extraction requires
-AVX2 on x86 or NEON on ARM. The Cargo configuration targets the build CPU.
-
+Build with Rust 1.99 or newer. SIMD minimizer extraction requires AVX2 on
+x86 or NEON on ARM. On x86-64, rust-edlib automatically selects its AVX-512F
+kernel when the running CPU and operating system support it and the alignment
+is eligible. This dispatch is enabled by default, including builds targeting
+`x86-64-v3`; other machines use the portable bit-vector kernel.
 
 ## Compiling
+
+For an x86-64 build with an AVX2 baseline and automatic Edlib AVX-512 dispatch:
+
 ```sh
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release  --features poa-avx512
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked
+```
 
-## or no avx512
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release 
+To also compile the optional POA AVX-512 support:
 
+```sh
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked --features poa-avx512
+```
+
+Both builds enable Edlib's runtime dispatch. `poa-avx512` controls the separate
+POA implementation. On ARM, use `cargo build --release --locked`.
+
+```sh
 ./target/release/turboasm --input reads.fastq.gz --out-dir assembly
 ```
 
