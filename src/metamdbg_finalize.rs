@@ -17,6 +17,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+const MAX_MASKED_CONTIG_LENGTH: usize = 60_000;
+const MASK_QUERY_FIXED_BYTES: usize = 8 * (1 << 20);
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct UsedRead {
     pub read_id: usize,
@@ -132,7 +135,7 @@ pub fn mask_intervals(lengths: &[usize], alignments: &[MaskAlignment]) -> Vec<(u
         } else {
             (a.target, a.query, a.target_start, a.target_end)
         };
-        if lengths[short] > 60000 || start >= end {
+        if lengths[short] > MAX_MASKED_CONTIG_LENGTH || start >= end {
             continue;
         }
         groups
@@ -222,7 +225,13 @@ struct MaskResult {
 /// Heuristic query working memory for seed records, anchors, chain compaction,
 /// retained mappings and traceback. Repetitive queries can exceed the estimate.
 fn mask_query_bytes(length: usize) -> usize {
-    length.saturating_mul(64).saturating_add(16 * (1 << 20))
+    // Reserve the 1 MiB mask cache plus a fixed margin for active matrices and
+    // query bookkeeping. The length term also covers seed/chaining/extension
+    // work. Active matrices can exceed this heuristic; oversized queries still
+    // run alone. Idle DP scratch is freed before the query returns its permit.
+    length
+        .saturating_mul(64)
+        .saturating_add(MASK_QUERY_FIXED_BYTES)
 }
 
 /// The complete target index is shared by all queries in a panel. Account for
@@ -267,6 +276,94 @@ fn mask_budget_bytes(
     baseline.max(recovered)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct MaskAdmissionStats {
+    jobs: usize,
+    max_jobs: usize,
+    max_estimate: usize,
+}
+
+struct MaskAdmissionState {
+    next: usize,
+    active: usize,
+    estimated_bytes: usize,
+    stats: MaskAdmissionStats,
+}
+
+/// Refill an ordered weighted queue whenever a completed query releases its
+/// estimate. No worker blocks waiting for memory admission. Scope-spawned jobs
+/// can execute nested Rayon work, including in a one-worker pool.
+///
+/// The callback must finish consuming all mapping results and drop its query
+/// scratch before returning. Completed output records may be moved into shared
+/// result storage; they are not active query working memory.
+fn for_each_mask_query(
+    costs: &[usize],
+    byte_budget: usize,
+    max_jobs: usize,
+    process: impl Fn(usize) + Sync,
+) -> MaskAdmissionStats {
+    let state = std::sync::Mutex::new(MaskAdmissionState {
+        next: 0,
+        active: 0,
+        estimated_bytes: 0,
+        stats: MaskAdmissionStats::default(),
+    });
+    let budget = byte_budget.max(1);
+    let max_jobs = max_jobs.max(1);
+    rayon::scope(|scope| dispatch_mask_queries(scope, &state, costs, budget, max_jobs, &process));
+    state.into_inner().unwrap().stats
+}
+
+fn dispatch_mask_queries<'scope, F: Fn(usize) + Sync>(
+    scope: &rayon::Scope<'scope>,
+    state: &'scope std::sync::Mutex<MaskAdmissionState>,
+    costs: &'scope [usize],
+    budget: usize,
+    max_jobs: usize,
+    process: &'scope F,
+) {
+    // Reserving a job counts it before it is spawned. Completion may refill
+    // other slots concurrently, but cannot exceed either admission bound.
+    let mut ready = Vec::new();
+    {
+        let mut state = state.lock().unwrap();
+        while state.next < costs.len() && state.active < max_jobs {
+            let index = state.next;
+            let cost = costs[index];
+            if state.active > 0
+                && (state.estimated_bytes > budget
+                    || cost > budget.saturating_sub(state.estimated_bytes))
+            {
+                break;
+            }
+            state.next += 1;
+            state.active += 1;
+            state.estimated_bytes += cost;
+            state.stats.jobs += 1;
+            state.stats.max_jobs = state.stats.max_jobs.max(state.active);
+            state.stats.max_estimate = state.stats.max_estimate.max(state.estimated_bytes);
+            ready.push((index, cost));
+            if cost > budget {
+                // The existing oversized-query-alone progress rule.
+                break;
+            }
+        }
+    }
+    for (index, cost) in ready {
+        scope.spawn(move |scope| {
+            // process returns only after its query-owned state is dropped.
+            process(index);
+            {
+                let mut state = state.lock().unwrap();
+                state.active -= 1;
+                state.estimated_bytes -= cost;
+            }
+            dispatch_mask_queries(scope, state, costs, budget, max_jobs, process);
+        });
+    }
+}
+
 fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<MaskResult> {
     // Freeze before building any mask panel; later panels cannot ratchet this
     // anchor upward using a peak caused by earlier mask waves.
@@ -278,8 +375,9 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
         .collect();
     let threads = rayon::current_num_threads().max(1);
     let ranges = panel_ranges(contigs, native_index_bases(config.memory_gb, 0.2));
-    let mut intervals = Vec::new();
+    let intervals = std::sync::Mutex::new(Vec::new());
     for (part, range) in ranges.iter().enumerate() {
+        let index_started = std::time::Instant::now();
         log::debug!("Native DNA mask panel {} of {}", part + 1, ranges.len());
         let names: Vec<_> = range.clone().map(|i| format!("ctg{i}")).collect();
         let references: Vec<_> = range
@@ -310,72 +408,63 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
                 | AlignFlags::NO_DUAL
                 | AlignFlags::NO_LJOIN,
         );
+        let index_seconds = index_started.elapsed().as_secs_f64();
         let current_rss = crate::pipeline::current_rss_bytes();
         let budget = mask_budget_bytes(config, threads, shared_index, historical_peak, current_rss);
-        let waves = ordered_job_waves(&query_costs, budget, threads);
-        if log::log_enabled!(log::Level::Debug) {
-            let max_jobs = waves.iter().map(|wave| wave.len()).max().unwrap_or(0);
-            let max_estimate = waves
-                .iter()
-                .map(|wave| {
-                    query_costs[wave.clone()]
-                        .iter()
-                        .fold(0usize, |sum, &cost| sum.saturating_add(cost))
-                })
-                .max()
-                .unwrap_or(0);
-            log::debug!(
-                "Native DNA mask panel {}/{}: {} MiB shared index estimate, {} MiB query budget; frozen peak {} MiB, post-index RSS {:?} MiB; {} ordered waves, at most {} jobs / {} MiB estimated",
-                part + 1,
-                ranges.len(),
-                shared_index / (1 << 20),
-                budget / (1 << 20),
-                historical_peak / (1 << 20),
-                current_rss.map(|rss| rss / (1 << 20)),
-                waves.len(),
-                max_jobs,
-                max_estimate / (1 << 20)
-            );
-        }
-        for wave in waves {
-            let first_query = wave.start;
-            let mapped: Vec<Vec<_>> = contigs[wave]
-                .par_iter()
-                .enumerate()
-                .map(|(local_query, c)| {
-                    let query = first_query + local_query;
-                    // ContigDerep passes qname=NULL: empty query name preserves
-                    // hash0 and does not activate name-based NO_DUAL filtering.
-                    mapper
-                        .map_summary("", &c.sequence)
-                        .filter_map(|m| {
-                            let target = range.start + m.target_id;
-                            if m.block_len == 0
-                                || target == query
-                                || c.sequence.len().min(contigs[target].sequence.len()) > 60000
-                            {
-                                return None;
-                            }
-                            let identity = (m.matches as f64 / m.block_len as f64) as f32;
-                            if identity < 0.9_f32 {
-                                return None;
-                            }
-                            Some(MaskAlignment {
-                                query,
-                                target,
-                                query_start: m.query_start,
-                                query_end: m.query_end,
-                                target_start: m.target_start,
-                                target_end: m.target_end,
-                                identity,
-                            })
-                        })
-                        .collect()
+        let mapping_started = std::time::Instant::now();
+        let admission = for_each_mask_query(&query_costs, budget, threads, |query| {
+            let c = &contigs[query];
+            // Consume the entire iterator and drop all query-owned mapping
+            // state before the admission callback returns its permit.
+            let mapped: Vec<_> = mapper
+                .map_mask_summary(
+                    &c.sequence,
+                    range.contains(&query).then(|| query - range.start),
+                    MAX_MASKED_CONTIG_LENGTH,
+                )
+                .filter_map(|m| {
+                    let target = range.start + m.target_id;
+                    if m.block_len == 0
+                        || target == query
+                        || c.sequence.len().min(contigs[target].sequence.len())
+                            > MAX_MASKED_CONTIG_LENGTH
+                    {
+                        return None;
+                    }
+                    let identity = (m.matches as f64 / m.block_len as f64) as f32;
+                    if identity < 0.9_f32 {
+                        return None;
+                    }
+                    Some(MaskAlignment {
+                        query,
+                        target,
+                        query_start: m.query_start,
+                        query_end: m.query_end,
+                        target_start: m.target_start,
+                        target_end: m.target_end,
+                        identity,
+                    })
                 })
                 .collect();
-            intervals.extend(mapped.into_iter().flatten());
-        }
+            // mask_intervals sorts/merges per-pair endpoints and combines
+            // bounds with integer max/min; query completion order is immaterial.
+            intervals.lock().unwrap().extend(mapped);
+        });
+        log::info!(
+            "DNA mask panel {}/{}: index {:.3}s, queries {:.3}s; {} queries, {} MiB query budget, at most {} admitted jobs / {} MiB estimated; frozen peak {} MiB, post-index RSS {:?} MiB",
+            part + 1,
+            ranges.len(),
+            index_seconds,
+            mapping_started.elapsed().as_secs_f64(),
+            admission.jobs,
+            budget / (1 << 20),
+            admission.max_jobs,
+            admission.max_estimate / (1 << 20),
+            historical_peak / (1 << 20),
+            current_rss.map(|rss| rss / (1 << 20))
+        );
     }
+    let intervals = intervals.into_inner().unwrap();
     Ok(MaskResult {
         bounds: mask_intervals(&lengths, &intervals),
         partitions: ranges.len(),

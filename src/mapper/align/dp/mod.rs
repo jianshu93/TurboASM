@@ -66,6 +66,16 @@ static DP_CACHE_CAP_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// [`set_dp_cache_cap_mb`] nor `RAMMAP_DP_CACHE_CAP_MB` is set.
 pub const DEFAULT_DP_CACHE_CAP_MB: usize = 16;
 
+/// Masking scopes enforce this smaller retained-buffer ceiling. Active matrix
+/// allocations still follow their exact alignment geometry without truncation.
+pub(crate) const MASK_DP_CACHE_BYTES: usize = 1 << 20;
+
+pub(crate) use common::ThreadCacheLimit;
+
+pub(crate) fn limit_current_thread_cache(limit_bytes: usize) -> ThreadCacheLimit {
+    common::limit_current_thread_cache(limit_bytes)
+}
+
 /// Pass to [`set_dp_cache_cap_mb`] (or set `RAMMAP_DP_CACHE_CAP_MB=0`) to disable the
 /// cap entirely, restoring the original unbounded high-water-mark caching behavior —
 /// each thread retains its largest-ever DP buffer for the lifetime of the run.

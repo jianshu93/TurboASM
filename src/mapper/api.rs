@@ -13,7 +13,7 @@
 use crate::mapper::align::extend::AlignmentContext;
 use crate::mapper::align::index::Index;
 use crate::mapper::align::junc::{self, JunctionDb};
-use crate::mapper::align::map::{AlignFlags, MapContext, MapOptions};
+use crate::mapper::align::map::{AlignFlags, MapContext, MapOptions, MaskTargets};
 use crate::mapper::align::pipeline::{self, OutputConfig, ReadInfo};
 use std::collections::HashMap;
 use std::io;
@@ -684,6 +684,46 @@ impl Aligner {
             &mut MappingSession::new(),
             pipeline::FrontendScratch::ReleaseAfterMapping,
         );
+        Self::mapping_summaries(pq)
+    }
+
+    /// Mask-only all-chain mapping. These targets are discarded by the mask
+    /// consumer regardless of alignment, so avoid aligning their chains.
+    /// Their seeds still participate in the unchanged chaining pass.
+    pub(crate) fn map_mask_summary(
+        &self,
+        seq: &[u8],
+        self_target: Option<usize>,
+        maximum_short_length: usize,
+    ) -> impl Iterator<Item = MappingSummary> + use<> {
+        debug_assert!(
+            self.options
+                .flags
+                .contains(AlignFlags::ALL_CHAINS | AlignFlags::NO_LJOIN)
+                && !self.options.flags.contains(AlignFlags::SPLICE)
+        );
+        let _cache_limit = crate::mapper::align::dp::limit_current_thread_cache(
+            crate::mapper::align::dp::MASK_DP_CACHE_BYTES,
+        )
+        .release_on_drop();
+        let mut session = MappingSession::new();
+        session.mapping.set_mask_targets(MaskTargets {
+            self_target,
+            maximum_short_length,
+        });
+        let pq = self.process_seq_in_session(
+            "",
+            seq,
+            MapOpts::default(),
+            &mut session,
+            pipeline::FrontendScratch::ReleaseAfterMapping,
+        );
+        Self::mapping_summaries(pq)
+    }
+
+    fn mapping_summaries(
+        pq: pipeline::ProcessedQuery,
+    ) -> impl Iterator<Item = MappingSummary> + use<> {
         // Match the public exporter's zip boundary as well as its row order.
         let count = pq.mapqs.len().min(pq.sam_pri.len());
         pq.results.into_iter().take(count).map(|r| MappingSummary {

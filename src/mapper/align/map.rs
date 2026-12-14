@@ -459,6 +459,15 @@ pub struct MapContext {
     // per call. Raw low-level users leave it unset so public Index mutations
     // remain visible when they reuse a MapContext with another query.
     index_alt_hint: Option<bool>,
+    // Final DNA masking can reject entire targets before base alignment. This
+    // is never used by public mapping or used-read support queries.
+    mask_targets: Option<MaskTargets>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MaskTargets {
+    pub self_target: Option<usize>,
+    pub maximum_short_length: usize,
 }
 
 impl Default for MapContext {
@@ -476,6 +485,7 @@ impl MapContext {
             mini_pos: Vec::with_capacity(1024),
             seed_scratch: crate::mapper::align::seed::SeedScratch::new(),
             index_alt_hint: None,
+            mask_targets: None,
         }
     }
 
@@ -486,6 +496,14 @@ impl MapContext {
     pub(crate) fn index_has_alt(&self, index: &Index) -> bool {
         self.index_alt_hint
             .unwrap_or_else(|| index.seqs.iter().any(|sequence| sequence.is_alt))
+    }
+
+    pub(crate) fn set_mask_targets(&mut self, targets: MaskTargets) {
+        self.mask_targets = Some(targets);
+    }
+
+    pub(super) fn mask_targets(&self) -> Option<MaskTargets> {
+        self.mask_targets
     }
 
     /// Seeding/chaining outputs own their registers and squeezed anchors.

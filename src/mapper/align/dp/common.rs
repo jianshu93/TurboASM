@@ -455,6 +455,78 @@ impl Drop for CachedAllocation {
 
 thread_local! {
     static DP_MEM_CACHE: Cell<Option<CachedAllocation>> = const { Cell::new(None) };
+    // A private query scope can retain less scratch than the process-wide
+    // setting. usize::MAX means no additional thread-local restriction.
+    static DP_CACHE_SCOPE_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Restore the previous thread-local retention ceiling when a mapping ends,
+/// including unwinding. This guard must stay on the thread that created it.
+#[must_use = "the cache limit lasts only while the guard is alive"]
+pub(crate) struct ThreadCacheLimit {
+    previous_limit: usize,
+    release_on_drop: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ThreadCacheLimit {
+    /// Return all idle query scratch before ending this retention scope. Mask
+    /// admission can then release the query's estimate without leaving its DP
+    /// cache resident outside that admission lifetime.
+    pub(crate) fn release_on_drop(mut self) -> Self {
+        self.release_on_drop = true;
+        self
+    }
+}
+
+#[inline]
+fn effective_cache_limit() -> usize {
+    let process_limit = match dp_cache_cap_bytes() {
+        0 => usize::MAX, // The public setting uses zero for unbounded retention.
+        bytes => bytes,
+    };
+    let scope_limit = DP_CACHE_SCOPE_LIMIT.try_with(Cell::get).unwrap_or(0);
+    process_limit.min(scope_limit)
+}
+
+fn evict_cache_above(limit: usize) {
+    let _ = DP_MEM_CACHE.try_with(|cache| {
+        let allocation = cache.take();
+        if allocation
+            .as_ref()
+            .is_some_and(|allocation| allocation.layout.size() <= limit)
+        {
+            cache.set(allocation);
+        }
+        // The local owner frees an oversized retained allocation here.
+    });
+}
+
+/// Restrict scratch retention for a synchronous query. Nested scopes can only
+/// lower the current ceiling and must end in the usual lexical nesting order.
+/// A zero local limit disables retention; active DP allocations are unchanged.
+pub(crate) fn limit_current_thread_cache(limit_bytes: usize) -> ThreadCacheLimit {
+    let previous_limit = DP_CACHE_SCOPE_LIMIT.with(|limit| {
+        let previous = limit.get();
+        limit.set(previous.min(limit_bytes));
+        previous
+    });
+    evict_cache_above(effective_cache_limit());
+    ThreadCacheLimit {
+        previous_limit,
+        release_on_drop: false,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for ThreadCacheLimit {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            release_current_thread_scratch();
+        }
+        let _ = DP_CACHE_SCOPE_LIMIT.try_with(|limit| limit.set(self.previous_limit));
+        evict_cache_above(effective_cache_limit());
+    }
 }
 
 pub(super) fn release_current_thread_scratch() {
@@ -504,8 +576,8 @@ impl Drop for AlignedMemory {
             layout: self.layout,
         });
         self.ptr = std::ptr::null_mut();
-        let cap = dp_cache_cap_bytes();
-        if cap != 0 && self.layout.size() > cap {
+        let cap = effective_cache_limit();
+        if self.layout.size() > cap {
             return; // the local owner frees an oversized active matrix
         }
         // A nested call can have returned another buffer while this matrix was
@@ -515,7 +587,7 @@ impl Drop for AlignedMemory {
             let candidate = allocation.take().unwrap();
             match cache
                 .take()
-                .filter(|previous| cap == 0 || previous.layout.size() <= cap)
+                .filter(|previous| previous.layout.size() <= cap)
             {
                 Some(previous) if previous.layout.size() >= candidate.layout.size() => {
                     cache.set(Some(previous));

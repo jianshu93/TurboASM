@@ -83,8 +83,11 @@ logical CPU cores through `num_cpus`; `--threads N` overrides the default.
 limit. Automatic final-mask query admission can reuse half the measured
 headroom below the peak recorded before masking, after each complete target
 index is resident. `--mask-memory-mb N` fixes the estimated concurrent query
-budget in MiB; an oversized query runs alone. These estimates do not impose a
-hard process RAM limit. `--temp-dir` selects the parent directory for temporary
+budget in MiB; an oversized query runs alone. Masking refills the allowance as
+queries finish. Each query reserves a fixed 8 MiB plus length-dependent work,
+uses a local 1 MiB DP cache ceiling, and releases idle scratch before returning
+its allowance. Active alignment matrices can exceed these estimates, which do
+not impose a hard process RAM limit. `--temp-dir` selects the parent directory for temporary
 data. Independent work shares a Rayon pool; k′ transitions and dependent graph
 edits remain ordered. Run `--help` for all options.
 
@@ -93,6 +96,8 @@ support, and terminal trimming with circular closure. Circular admission counts
 supported, cropped circles within the configured estimated memory budget.
 Automatic circular admission also uses measured headroom below the peak before
 closure; an explicit `--circular-memory-mb` value retains its fixed allowance.
+Each mask panel also reports index and query times, its query budget, and the
+maximum admitted job count and estimated bytes.
 
 The default nucleotide polishing kernel uses one score matrix when its
 gap-opening penalty is zero and scores fit its SIMD range, reconstructing gap

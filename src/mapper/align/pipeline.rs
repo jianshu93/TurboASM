@@ -1959,6 +1959,25 @@ fn process_query_core(
 
     let qlen = qseq.len();
 
+    // These targets cannot contribute an interval to final DNA masking. Keep
+    // the complete index, seeding/chaining decisions and squeezed coordinates;
+    // only omit base alignment for the target's entire chain/split family.
+    // ALL_CHAINS bypasses cross-hit selection and NO_LJOIN prevents joining a
+    // rejected chain to another target. Public mapping has no such filter.
+    if out.do_cigar
+        && opt
+            .flags
+            .contains(AlignFlags::ALL_CHAINS | AlignFlags::NO_LJOIN)
+        && !opt.flags.contains(AlignFlags::SPLICE)
+        && let Some(targets) = map_ctx.mask_targets()
+    {
+        regs.retain(|r| {
+            Some(r.ref_id) != targets.self_target
+                && (qlen <= targets.maximum_short_length
+                    || mi.seqs[r.ref_id].len <= targets.maximum_short_length)
+        });
+    }
+
     let mut results: Vec<AlnResult> = Vec::with_capacity(regs.len());
     let mut recalc_infos: Vec<DpRecalcInfo> = Vec::with_capacity(regs.len());
 
