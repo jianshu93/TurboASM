@@ -455,6 +455,10 @@ pub struct MapContext {
     pub mini_pos: Vec<u64>,
     /// Scratch buffers reused across collect_seed_hits* calls.
     pub seed_scratch: crate::mapper::align::seed::SeedScratch,
+    // Aligner owns an immutable index and supplies this once-derived property
+    // per call. Raw low-level users leave it unset so public Index mutations
+    // remain visible when they reuse a MapContext with another query.
+    index_alt_hint: Option<bool>,
 }
 
 impl Default for MapContext {
@@ -471,7 +475,17 @@ impl MapContext {
             chain_bufs: ChainingBuffers::new(),
             mini_pos: Vec::with_capacity(1024),
             seed_scratch: crate::mapper::align::seed::SeedScratch::new(),
+            index_alt_hint: None,
         }
+    }
+
+    pub(crate) fn set_index_alt_hint(&mut self, has_alt: bool) {
+        self.index_alt_hint = Some(has_alt);
+    }
+
+    pub(crate) fn index_has_alt(&self, index: &Index) -> bool {
+        self.index_alt_hint
+            .unwrap_or_else(|| index.seqs.iter().any(|sequence| sequence.is_alt))
     }
 
     /// Seeding/chaining outputs own their registers and squeezed anchors.
@@ -1399,8 +1413,7 @@ pub fn map_query_multi(
         ((r.score as u64) << 32) | r.hash as u64
     });
     // Mark ALT-contig chains, then re-sort with alt-scaled scores
-    let n_alt = mi.seqs.iter().filter(|s| s.is_alt).count();
-    if n_alt > 0 {
+    if ctx.index_has_alt(mi) {
         for r in regs0.iter_mut() {
             if mi.seqs[r.ref_id].is_alt {
                 r.is_alt = true;
@@ -1862,8 +1875,7 @@ pub fn map_query(
         ((r.score as u64) << 32) | r.hash as u64
     });
     // Mark ALT-contig chains, then re-sort with alt-scaled scores
-    let n_alt = mi.seqs.iter().filter(|s| s.is_alt).count();
-    if n_alt > 0 {
+    if ctx.index_has_alt(mi) {
         for r in regs.iter_mut() {
             if mi.seqs[r.ref_id].is_alt {
                 r.is_alt = true;

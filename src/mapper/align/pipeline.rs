@@ -9,8 +9,9 @@
 //! PAF or SAM via `format_output`.
 
 use crate::mapper::align::extend::{
-    AlignAnchorContext, AlignmentContext, CigarOp, align_anchors, build_scoring_matrix_full,
-    convert_cigar_to_eqx_pub, fix_cigar_pub, fmt_cigar, fmt_cs, fmt_ds, fmt_md,
+    AlignAnchorContext, AlignmentContext, CigarOp, align_anchors_with_summary,
+    build_scoring_matrix_full, cigar_with_summary, fix_cigar_pub, fmt_cigar, fmt_cs, fmt_ds,
+    fmt_md,
 };
 use crate::mapper::align::extend::{encode_nt4_rc, rev_comp, rev_comp_nt4};
 use crate::mapper::align::filter::{
@@ -52,82 +53,6 @@ fn fast_log2(x: f32) -> f32 {
     z_bits += 127 << 23;
     let z = f32::from_bits(z_bits);
     log_2 + ((-0.34484843 * z + 2.024_665_8) * z - 0.674_877_6)
-}
-
-// Compute dp_max (maximum segment alignment score) with log-gap scoring
-/// Compute dp_max by walking the CIGAR base-by-base.
-/// Uses the full scoring matrix for per-base scoring (important for transition scoring).
-/// qseq/tseq are the aligned regions (0-indexed, encoded as 0=A,1=C,2=G,3=T,4=N).
-fn compute_alignment_score_max(
-    ops: &[CigarOp],
-    mat: &[i8; 25],
-    q: i32,
-    e: i32,
-    qseq: &[u8],
-    tseq: &[u8],
-    log_gap: bool,
-) -> i32 {
-    let mut s: f64 = 0.0;
-    let mut max: f64 = 0.0;
-    let mut qoff: usize = 0;
-    let mut toff: usize = 0;
-    for op in ops {
-        let len = op.len as usize;
-        match op.op {
-            '=' | 'X' | 'M' => {
-                // Walk base-by-base, look up score from matrix
-                for l in 0..len {
-                    let cq = if qoff + l < qseq.len() {
-                        qseq[qoff + l] as usize
-                    } else {
-                        4
-                    };
-                    let ct = if toff + l < tseq.len() {
-                        tseq[toff + l] as usize
-                    } else {
-                        4
-                    };
-                    s += mat[ct * 5 + cq] as f64;
-                    if s < 0.0 {
-                        s = 0.0;
-                    } else if s > max {
-                        max = s;
-                    }
-                }
-                qoff += len;
-                toff += len;
-            }
-            'I' => {
-                // log_gap uses logarithmic penalty, else flat q+e
-                if log_gap {
-                    s -= (q as f64) + (e as f64) * fast_log2(1.0 + len as f32) as f64;
-                } else {
-                    s -= (q + e) as f64;
-                }
-                if s < 0.0 {
-                    s = 0.0;
-                }
-                qoff += len;
-            }
-            'D' => {
-                // same log_gap vs flat distinction
-                if log_gap {
-                    s -= (q as f64) + (e as f64) * fast_log2(1.0 + len as f32) as f64;
-                } else {
-                    s -= (q + e) as f64;
-                }
-                if s < 0.0 {
-                    s = 0.0;
-                }
-                toff += len;
-            }
-            'N' => {
-                toff += len;
-            }
-            _ => {}
-        }
-    }
-    (max + 0.499) as i32
 }
 
 /// CIGAR-derived alignment statistics: matches, edit distance, divergence, etc.
@@ -290,40 +215,6 @@ pub struct DpRecalcInfo {
 }
 
 impl DpRecalcInfo {
-    fn from_ops(ops: &[CigarOp]) -> Self {
-        let mut mlen = 0i32;
-        let mut blen = 0i32;
-        let mut n_gap = 0i32;
-        let mut n_gapo = 0i32;
-        let mut sum_log_gap = 0.0f64;
-        for op in ops {
-            match op.op {
-                '=' | 'M' => {
-                    mlen += op.len as i32;
-                    blen += op.len as i32;
-                }
-                'X' => {
-                    blen += op.len as i32;
-                }
-                'I' | 'D' => {
-                    blen += op.len as i32;
-                    n_gapo += 1;
-                    n_gap += op.len as i32;
-                    sum_log_gap += fast_log2(1.0 + op.len as f32) as f64;
-                }
-                _ => {}
-            }
-        }
-        DpRecalcInfo {
-            match_len: mlen,
-            block_len: blen,
-            num_ambiguous: 0,
-            gap_bases: n_gap,
-            gap_opens: n_gapo,
-            sum_log_gap,
-        }
-    }
-
     /// Reconstruct DpRecalcInfo from a CIGAR string (e.g. "10M2I5M3D8M").
     pub fn from_cigar_str(cigar: &str) -> Self {
         let mut mlen = 0i32;
@@ -862,8 +753,8 @@ fn align_single_mapping(
         } else {
             rgn_end - rgn_start
         };
-        let aln_result = if use_qstrand_rev {
-            align_anchors(
+        let (aln_result, summary) = if use_qstrand_rev {
+            align_anchors_with_summary(
                 &mut mapping.anchors,
                 query_seq_for_aln,
                 &mut qstrand_owned,
@@ -872,7 +763,7 @@ fn align_single_mapping(
                 &call_ctx,
             )
         } else {
-            align_anchors(
+            align_anchors_with_summary(
                 &mut mapping.anchors,
                 query_seq_for_aln,
                 &mut ctx.target_buf[..region_size],
@@ -983,31 +874,16 @@ fn align_single_mapping(
 
         // Use raw dp_score from DP segments (for AS tag)
         align_score = aln_result.dp_score;
-        // Build scoring matrix — use region-relative coords for sequence access
-        let mat = crate::mapper::align::extend::build_scoring_matrix_full(
-            opt.scoring.match_score,
-            opt.scoring.mismatch_penalty,
-            opt.scoring.transition,
-            opt.scoring.ambig_penalty,
-        );
         let rgn_rs = aln_result.ref_start; // region-relative
-        let rgn_re = aln_result.ref_end; // region-relative
-        let aln_qseq = &query_seq_for_aln[new_qs..new_qe];
-        let aln_tseq = &target_region[rgn_rs..rgn_re];
-        // SR uses flat q+e penalty; non-SR uses logarithmic gap penalty
-        let log_gap = !opt
-            .flags
-            .intersects(AlignFlags::SHORT_READ | AlignFlags::SR_RNA);
-        dp_max = compute_alignment_score_max(
-            &ops,
-            &mat,
-            opt.scoring.gap_open,
-            opt.scoring.gap_extend,
-            aln_qseq,
-            aln_tseq,
-            log_gap,
-        );
-        recalc_info = DpRecalcInfo::from_ops(&ops);
+        dp_max = summary.dp_max;
+        recalc_info = DpRecalcInfo {
+            match_len: summary.recalc_match_len,
+            block_len: summary.recalc_block_len,
+            num_ambiguous: 0,
+            gap_bases: summary.gap_bases,
+            gap_opens: summary.gap_opens,
+            sum_log_gap: summary.sum_log_gap,
+        };
 
         if mapping.is_reverse && !is_qstrand {
             qs = qlen - new_qe;
@@ -1019,13 +895,12 @@ fn align_single_mapping(
         rs = new_rs;
         re = new_re;
 
-        let stats = CigarStats::from_cigar(&ops, aln_qseq, aln_tseq);
-        matches = stats.matches;
-        nm = stats.edit_distance;
-        block_len = stats.block_len;
-        nn = stats.num_ambiguous;
-        de = stats.divergence;
-        has_n_skip = stats.has_n_skip;
+        matches = summary.matches;
+        nm = summary.edit_distance;
+        block_len = summary.block_len;
+        nn = summary.num_ambiguous;
+        de = summary.divergence;
+        has_n_skip = summary.has_n_skip;
 
         cigar_str = fmt_cigar(&ops, out.eqx);
         if out.do_cs {
@@ -1274,33 +1149,24 @@ fn try_align_inversion(
     q_off += qshift;
     t_off += tshift;
 
-    // Convert CIGAR to =/X ops
-    let raw_cigar = &ez.cigar;
-    let ops = convert_cigar_to_eqx_pub(raw_cigar, &qseq, &tseq, q_off as usize, t_off as usize);
-    let mut condensed: Vec<CigarOp> = Vec::new();
-    for op in &ops {
-        if let Some(last) = condensed.last_mut()
-            && last.op == op.op
-        {
-            last.len += op.len;
-            continue;
-        }
-        condensed.push(op.clone());
-    }
-
-    // Compute stats
+    // Produce the same condensed operations and inversion statistics together.
     let log_gap = !opt
         .flags
         .intersects(AlignFlags::SHORT_READ | AlignFlags::SR_RNA);
-    let dp_max = compute_alignment_score_max(
-        &condensed,
+    let (condensed, summary) = cigar_with_summary(
+        &ez.cigar,
+        &qseq,
+        &tseq,
+        q_off as usize,
+        t_off as usize,
+        qseq.len(),
+        tseq.len(),
         &mat,
         opt.scoring.gap_open,
         opt.scoring.gap_extend,
-        &qseq[q_off as usize..],
-        &tseq[t_off as usize..],
         log_gap,
     );
+    let dp_max = summary.dp_max;
     // Add back the cost of the stripped leading gap
     let stripped_gap_len = qshift + tshift; // exactly one of qshift/tshift is non-zero
     let align_score = if stripped_gap_len > 0 {
@@ -1334,14 +1200,11 @@ fn try_align_inversion(
         String::new()
     };
 
-    let aln_qseq = &qseq[q_off as usize..];
-    let aln_tseq = &tseq[t_off as usize..];
-    let stats = CigarStats::from_cigar(&condensed, aln_qseq, aln_tseq);
-    let matches = stats.matches;
-    let nm = stats.edit_distance;
-    let block_len = stats.block_len;
-    let nn = stats.num_ambiguous;
-    let de = stats.divergence;
+    let matches = summary.matches;
+    let nm = summary.edit_distance;
+    let block_len = summary.block_len;
+    let nn = summary.num_ambiguous;
+    let de = summary.divergence;
 
     Some(AlnResult {
         ref_id: rid,
@@ -2069,8 +1932,8 @@ fn process_query_core(
     let squeezed = map_result.squeezed;
     let split_mode = out.split_mode;
     // Mark ALT contigs on chains before sorting
-    let n_alt = mi.seqs.iter().filter(|s| s.is_alt).count();
-    if n_alt > 0 {
+    let has_alt = map_ctx.index_has_alt(mi);
+    if has_alt {
         for r in regs.iter_mut() {
             if mi.seqs[r.ref_id].is_alt {
                 r.is_alt = true;
@@ -2085,7 +1948,7 @@ fn process_query_core(
     if !regs.is_empty() {
         let alt_drop = opt.filtering.alt_drop;
         regs.sort_by_cached_key(|r| {
-            let sc = if n_alt > 0 && r.is_alt {
+            let sc = if has_alt && r.is_alt {
                 scale_alt_score(r.score, alt_drop)
             } else {
                 r.score
@@ -2120,13 +1983,16 @@ fn process_query_core(
         work_queue.push_back((r, 0));
     }
 
-    // Encode the query once per outer call (forward + reverse-complement)
-    // and pass references into `align_single_mapping`. Previously each
-    // chain re-encoded the query inside `align_single_mapping` — catastrophic
-    // at chromosome-scale qlens (a 248 Mb chr1 query × 679k chains ≈ 170 TB
-    // of encoding work).
-    let qseq_fwd_nt4: Vec<u8> = qseq.iter().map(|&b| encode_nt4(b)).collect();
-    let qseq_rc_nt4: Vec<u8> = encode_nt4_rc(qseq);
+    // Chaining-only mappings never read encoded DNA. Base alignment and inline
+    // inversion checks use these once per query, provided a chain survived.
+    let (qseq_fwd_nt4, qseq_rc_nt4) = if out.do_cigar && !work_queue.is_empty() {
+        (
+            qseq.iter().map(|&b| encode_nt4(b)).collect::<Vec<u8>>(),
+            encode_nt4_rc(qseq),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     while let Some((mut r, parent_depth)) = work_queue.pop_front() {
         let is_split_part = parent_depth > 0;

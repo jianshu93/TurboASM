@@ -224,6 +224,21 @@ pub struct MapResult {
     pub mappings: Vec<Mapping>,
 }
 
+/// Mapping fields consumed by finalization without exported CIGAR or SAM tags.
+/// Base alignment, registration filtering and result order are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MappingSummary {
+    pub target_id: usize,
+    pub target_start: usize,
+    pub target_end: usize,
+    pub query_start: usize,
+    pub query_end: usize,
+    pub strand: Strand,
+    pub matches: usize,
+    pub block_len: usize,
+    pub score: i32,
+}
+
 /// Worker-local reusable scratch for successive single-read mappings.
 ///
 /// The mapping pipeline resets its query-dependent vectors on each call; the
@@ -249,6 +264,9 @@ impl MappingSession {
 ///
 pub struct Aligner {
     index: Index,
+    /// The owned index is immutable after construction. Raw Index users retain
+    /// dynamic ALT checks through MapContext when no aligner hint is supplied.
+    has_alt_targets: bool,
     /// Immutable target names shared by results without an O(target-count)
     /// temporary name table or repeated target-name allocations per query.
     target_names: Box<[Arc<str>]>,
@@ -521,8 +539,10 @@ impl AlignerBuilder {
             .iter()
             .map(|target| Arc::from(target.name.as_str()))
             .collect();
+        let has_alt_targets = index.seqs.iter().any(|target| target.is_alt);
         Aligner {
             index,
+            has_alt_targets,
             target_names,
             options: opt,
             out_cfg,
@@ -648,6 +668,41 @@ impl Aligner {
         self.map_seq_with(name, seq, MapOpts::default())
     }
 
+    /// Run the usual mapping pipeline while omitting output-only conversions.
+    /// In particular, this does not disable base alignment when CIGAR is enabled.
+    /// The owned iterator releases each internal result as it is consumed and
+    /// avoids an additional result vector alongside the processed query.
+    pub(crate) fn map_summary(
+        &self,
+        name: &str,
+        seq: &[u8],
+    ) -> impl Iterator<Item = MappingSummary> + use<> {
+        let pq = self.process_seq_in_session(
+            name,
+            seq,
+            MapOpts::default(),
+            &mut MappingSession::new(),
+            pipeline::FrontendScratch::ReleaseAfterMapping,
+        );
+        // Match the public exporter's zip boundary as well as its row order.
+        let count = pq.mapqs.len().min(pq.sam_pri.len());
+        pq.results.into_iter().take(count).map(|r| MappingSummary {
+            target_id: r.ref_id,
+            target_start: r.ref_start,
+            target_end: r.ref_end,
+            query_start: r.query_start,
+            query_end: r.query_end,
+            strand: if r.is_reverse {
+                Strand::Reverse
+            } else {
+                Strand::Forward
+            },
+            matches: r.matches,
+            block_len: r.block_len,
+            score: r.align_score,
+        })
+    }
+
     /// Align a single-end read with per-call options (CS/MD toggles).
     ///
     /// If a jump-splice database is loaded ([`Aligner::load_jump_bed`]) and `AlignFlags::SPLICE` is set,
@@ -694,6 +749,38 @@ impl Aligner {
         scratch: pipeline::FrontendScratch,
     ) -> MapResult {
         let out = self.resolve_out_cfg(&opts);
+        let pq = self.process_seq_with_out(name, seq, session, scratch, &out);
+        to_map_result(
+            &pq,
+            &self.index,
+            &self.target_names,
+            &out,
+            &self.options,
+            seq.len(),
+        )
+    }
+
+    fn process_seq_in_session(
+        &self,
+        name: &str,
+        seq: &[u8],
+        opts: MapOpts,
+        session: &mut MappingSession,
+        scratch: pipeline::FrontendScratch,
+    ) -> pipeline::ProcessedQuery {
+        let out = self.resolve_out_cfg(&opts);
+        self.process_seq_with_out(name, seq, session, scratch, &out)
+    }
+
+    fn process_seq_with_out(
+        &self,
+        name: &str,
+        seq: &[u8],
+        session: &mut MappingSession,
+        scratch: pipeline::FrontendScratch,
+        out: &OutputConfig,
+    ) -> pipeline::ProcessedQuery {
+        session.mapping.set_index_alt_hint(self.has_alt_targets);
         let mut pq = pipeline::process_query_with_scratch_policy(
             &self.options,
             &self.index,
@@ -702,7 +789,7 @@ impl Aligner {
             &mut session.alignment,
             &mut session.mapping,
             self.junc_db.as_ref(),
-            &out,
+            out,
             scratch,
         );
         if let Some(jdb) = self
@@ -715,7 +802,7 @@ impl Aligner {
                 crate::mapper::align::jump::jump_split(
                     &self.index,
                     &self.options,
-                    &out,
+                    out,
                     qlen,
                     seq,
                     r,
@@ -723,14 +810,7 @@ impl Aligner {
                 );
             }
         }
-        to_map_result(
-            &pq,
-            &self.index,
-            &self.target_names,
-            &out,
-            &self.options,
-            seq.len(),
-        )
+        pq
     }
 
     /// Align a paired-end read pair against the reference.
@@ -742,6 +822,7 @@ impl Aligner {
     pub fn map_pair_with(&self, name: &str, seq1: &[u8], seq2: &[u8], opts: MapOpts) -> MapResult {
         let mut ctx = AlignmentContext::new();
         let mut map_ctx = MapContext::new();
+        map_ctx.set_index_alt_hint(self.has_alt_targets);
         let out = self.resolve_out_cfg(&opts);
         let read1 = ReadInfo {
             qname: name,

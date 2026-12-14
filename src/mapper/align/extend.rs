@@ -1777,6 +1777,208 @@ fn finalize_cigar(
     (condensed, final_qs, final_rs)
 }
 
+/// Statistics collected while producing the same condensed EQX operations.
+/// The recalc counts deliberately retain their existing pre-ambiguity values;
+/// post-alignment filtering uses those separately from exported match counts.
+#[derive(Default)]
+pub(crate) struct CigarSummary {
+    pub matches: usize,
+    pub edit_distance: u32,
+    pub block_len: usize,
+    pub num_ambiguous: usize,
+    pub divergence: f64,
+    pub has_n_skip: bool,
+    pub dp_max: i32,
+    pub recalc_match_len: i32,
+    pub recalc_block_len: i32,
+    pub gap_bases: i32,
+    pub gap_opens: i32,
+    pub sum_log_gap: f64,
+}
+
+#[inline]
+fn cigar_log2(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let log_2 = ((bits >> 23) & 255) as f32 - 128.0;
+    let mut z_bits = bits;
+    z_bits &= !(255 << 23);
+    z_bits += 127 << 23;
+    let z = f32::from_bits(z_bits);
+    log_2 + ((-0.34484843 * z + 2.024_665_8) * z - 0.674_877_6)
+}
+
+/// Combine exported statistics, filtering counts and dp_max in one traversal
+/// of the existing condensed EQX operations. The converter's run scanning is
+/// retained: fusing per-base output mutation with scoring costs more than the
+/// second sequential pass on ordinary long matching runs.
+#[allow(clippy::too_many_arguments)]
+fn summarize_cigar_ops(
+    ops: &[CigarOp],
+    mat: &[i8; 25],
+    gap_open: i32,
+    gap_extend: i32,
+    qseq: &[u8],
+    tseq: &[u8],
+    log_gap: bool,
+) -> CigarSummary {
+    let (mut m_count, mut x_count, mut i_count, mut d_count) = (0u32, 0u32, 0u32, 0u32);
+    let (mut ambiguous, mut ambiguous_matches, mut gap_opens) = (0u32, 0u32, 0u32);
+    let (mut qoff, mut toff) = (0usize, 0usize);
+    let (mut score, mut maximum, mut sum_log_gap) = (0.0f64, 0.0f64, 0.0f64);
+    let mut has_n_skip = false;
+    for op in ops {
+        let len = op.len as usize;
+        match op.op {
+            '=' | 'X' | 'M' => {
+                if op.op == 'X' {
+                    x_count += op.len;
+                } else {
+                    m_count += op.len;
+                }
+                let mut run_ambiguous = 0u32;
+                if qoff + len <= qseq.len() && toff + len <= tseq.len() {
+                    for (&query, &target) in
+                        qseq[qoff..qoff + len].iter().zip(&tseq[toff..toff + len])
+                    {
+                        run_ambiguous += (query > 3 || target > 3) as u32;
+                        score += mat[target as usize * 5 + query as usize] as f64;
+                        if score < 0.0 {
+                            score = 0.0;
+                        } else if score > maximum {
+                            maximum = score;
+                        }
+                    }
+                } else {
+                    // Match the old score fallback to N outside an aligned
+                    // slice; missing bytes do not add an ambiguity count.
+                    for pos in 0..len {
+                        let query = qseq.get(qoff + pos).copied();
+                        let target = tseq.get(toff + pos).copied();
+                        run_ambiguous +=
+                            (query.is_some_and(|b| b > 3) || target.is_some_and(|b| b > 3)) as u32;
+                        score += mat[target.unwrap_or(4) as usize * 5 + query.unwrap_or(4) as usize]
+                            as f64;
+                        if score < 0.0 {
+                            score = 0.0;
+                        } else if score > maximum {
+                            maximum = score;
+                        }
+                    }
+                }
+                ambiguous += run_ambiguous;
+                if op.op != 'X' {
+                    ambiguous_matches += run_ambiguous;
+                }
+                qoff += len;
+                toff += len;
+            }
+            'I' | 'D' => {
+                gap_opens += 1;
+                let log = cigar_log2(1.0 + op.len as f32) as f64;
+                sum_log_gap += log;
+                if log_gap {
+                    score -= gap_open as f64 + gap_extend as f64 * log;
+                } else {
+                    score -= (gap_open + gap_extend) as f64;
+                }
+                if score < 0.0 {
+                    score = 0.0;
+                }
+                if op.op == 'I' {
+                    i_count += op.len;
+                    if qoff < qseq.len() {
+                        ambiguous += qseq[qoff..(qoff + len).min(qseq.len())]
+                            .iter()
+                            .filter(|&&b| b > 3)
+                            .count() as u32;
+                    }
+                    qoff += len;
+                } else {
+                    d_count += op.len;
+                    if toff < tseq.len() {
+                        ambiguous += tseq[toff..(toff + len).min(tseq.len())]
+                            .iter()
+                            .filter(|&&b| b > 3)
+                            .count() as u32;
+                    }
+                    toff += len;
+                }
+            }
+            'N' => {
+                has_n_skip = true;
+                toff += len;
+            }
+            _ => {}
+        }
+    }
+    let matches = (m_count - ambiguous_matches) as usize;
+    let edit_distance = x_count + i_count + d_count + ambiguous_matches;
+    let all_bases = m_count + x_count + i_count + d_count;
+    let block_len = (all_bases - ambiguous) as usize;
+    let nn = ambiguous as usize;
+    let gaps = i_count + d_count;
+    let denominator = block_len as f64 + nn as f64 - gaps as f64 + gap_opens as f64;
+    let divergence = if denominator > 0.0 {
+        1.0 - matches as f64 / denominator
+    } else {
+        0.0
+    };
+    CigarSummary {
+        matches,
+        edit_distance,
+        block_len,
+        num_ambiguous: nn,
+        divergence,
+        has_n_skip,
+        dp_max: (maximum + 0.499) as i32,
+        recalc_match_len: m_count as i32,
+        recalc_block_len: all_bases as i32,
+        gap_bases: gaps as i32,
+        gap_opens: gap_opens as i32,
+        sum_log_gap,
+    }
+}
+
+/// Keep the original conversion/condensation order and fuse the subsequent
+/// score/ambiguity walks. Conversion sees complete sequences; statistics see
+/// the same bounded aligned slices as the former pipeline implementation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cigar_with_summary(
+    raw: &[u32],
+    qseq: &[u8],
+    tseq: &[u8],
+    qs: usize,
+    rs: usize,
+    qe: usize,
+    re: usize,
+    mat: &[i8; 25],
+    gap_open: i32,
+    gap_extend: i32,
+    log_gap: bool,
+) -> (Vec<CigarOp>, CigarSummary) {
+    let expanded = convert_cigar_to_eqx(raw, qseq, tseq, qs, rs);
+    let mut ops: Vec<CigarOp> = Vec::new();
+    for op in expanded {
+        if let Some(last) = ops.last_mut()
+            && last.op == op.op
+        {
+            last.len += op.len;
+        } else {
+            ops.push(op);
+        }
+    }
+    let summary = summarize_cigar_ops(
+        &ops,
+        mat,
+        gap_open,
+        gap_extend,
+        &qseq[qs..qe],
+        &tseq[rs..re],
+        log_gap,
+    );
+    (ops, summary)
+}
+
 /// Align a chain of anchors to produce CIGAR operations.
 ///
 /// This is the monolithic alignment entry point.
@@ -1809,6 +2011,29 @@ pub fn align_anchors(
     opt: &MapOptions,
     call: &AlignAnchorContext,
 ) -> AlignResult {
+    align_anchors_impl(anchors, qseq, tseq, lazy_extract, opt, call, false).0
+}
+
+pub(crate) fn align_anchors_with_summary(
+    anchors: &mut [Minimizer],
+    qseq: &[u8],
+    tseq: &mut [u8],
+    lazy_extract: Option<(&crate::mapper::align::index::Index, usize, usize)>,
+    opt: &MapOptions,
+    call: &AlignAnchorContext,
+) -> (AlignResult, CigarSummary) {
+    align_anchors_impl(anchors, qseq, tseq, lazy_extract, opt, call, true)
+}
+
+fn align_anchors_impl(
+    anchors: &mut [Minimizer],
+    qseq: &[u8],
+    tseq: &mut [u8],
+    lazy_extract: Option<(&crate::mapper::align::index::Index, usize, usize)>,
+    opt: &MapOptions,
+    call: &AlignAnchorContext,
+    collect_summary: bool,
+) -> (AlignResult, CigarSummary) {
     // Local bindings from opt/call to avoid modifying the function body
     let a = opt.scoring.match_score;
     let b = opt.scoring.mismatch_penalty;
@@ -1854,7 +2079,7 @@ pub fn align_anchors(
         split_inv: false,
     };
     if anchors.is_empty() {
-        return empty;
+        return (empty, CigarSummary::default());
     }
 
     let mat = build_scoring_matrix_full(a, b, transition, sc_ambi);
@@ -1929,7 +2154,7 @@ pub fn align_anchors(
         lazy_extract,
     ) {
         Some(t) => t,
-        None => return empty,
+        None => return (empty, CigarSummary::default()),
     };
     let TrimResult {
         as1_offset,
@@ -2661,20 +2886,47 @@ pub fn align_anchors(
         }
     }
 
-    // --- Steps 8-9: fix_cigar + convert M→=/X + condense ---
-    let (condensed, final_qs, final_rs) = finalize_cigar(raw_cigar, qseq, tseq, qs1, rs1);
+    // --- Steps 8-9: same normalization and EQX operations. Mapping callers
+    // combine score and ambiguity accounting before returning, avoiding the
+    // pipeline's separate later base walks.
+    let (condensed, final_qs, final_rs, summary) = if collect_summary {
+        let (qshift, tshift) = fix_cigar(&mut raw_cigar, qseq, tseq, qs1, rs1);
+        let final_qs = qs1 + qshift;
+        let final_rs = rs1 + tshift;
+        let log_gap = !flags.intersects(AlignFlags::SHORT_READ | AlignFlags::SR_RNA);
+        let (ops, summary) = cigar_with_summary(
+            &raw_cigar,
+            qseq,
+            tseq,
+            final_qs as usize,
+            final_rs as usize,
+            cmp::max(0, final_qe) as usize,
+            cmp::max(0, final_re) as usize,
+            &mat,
+            q,
+            e,
+            log_gap,
+        );
+        (ops, final_qs, final_rs, summary)
+    } else {
+        let (ops, final_qs, final_rs) = finalize_cigar(raw_cigar, qseq, tseq, qs1, rs1);
+        (ops, final_qs, final_rs, CigarSummary::default())
+    };
 
-    AlignResult {
-        cigar_ops: condensed,
-        query_start: cmp::max(0, final_qs) as usize,
-        query_end: cmp::max(0, final_qe) as usize,
-        ref_start: cmp::max(0, final_rs) as usize,
-        ref_end: cmp::max(0, final_re) as usize,
-        dp_score,
-        split_right_anchors,
-        split_offset_in_orig,
-        split_inv: split_inv_flag,
-    }
+    (
+        AlignResult {
+            cigar_ops: condensed,
+            query_start: cmp::max(0, final_qs) as usize,
+            query_end: cmp::max(0, final_qe) as usize,
+            ref_start: cmp::max(0, final_rs) as usize,
+            ref_end: cmp::max(0, final_re) as usize,
+            dp_score,
+            split_right_anchors,
+            split_offset_in_orig,
+            split_inv: split_inv_flag,
+        },
+        summary,
+    )
 }
 
 /// Public wrapper for convert_cigar_to_eqx (used by pipeline.rs for inversion alignment)

@@ -88,6 +88,12 @@ hard process RAM limit. `--temp-dir` selects the parent directory for temporary
 data. Independent work shares a Rayon pool; k′ transitions and dependent graph
 edits remain ordered. Run `--help` for all options.
 
+Finalization reports separate elapsed times for DNA interval masking, used-read
+support, and terminal trimming with circular closure. Circular admission counts
+supported, cropped circles within the configured estimated memory budget.
+Automatic circular admission also uses measured headroom below the peak before
+closure; an explicit `--circular-memory-mb` value retains its fixed allowance.
+
 The default nucleotide polishing kernel uses one score matrix when its
 gap-opening penalty is zero and scores fit its SIMD range, reconstructing gap
 scores during traceback with the same tie decisions.
