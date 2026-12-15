@@ -115,6 +115,10 @@ impl CompactAdjacency {
         Self::default()
     }
 
+    pub(crate) fn reserve_handles(&mut self, additional: usize) {
+        self.successors.reserve_exact(additional);
+    }
+
     pub(crate) fn add_handle(&mut self) -> usize {
         let handle = self.successors.len();
         u32::try_from(handle).expect("unitig graph exceeds u32 handle capacity");
@@ -178,6 +182,57 @@ impl CompactAdjacency {
                 }
             }
         }
+    }
+
+    /// Renumber a stable subset of physical unitigs without duplicating the
+    /// graph's edge payload. `u32::MAX` marks a removed physical unitig.
+    pub(crate) fn pack(&mut self, remap: &[u32]) {
+        self.finish_build();
+        assert_eq!(self.successors.len(), remap.len() * 2);
+        // Both indexes use old handles. Release the exceptional incoming index
+        // before rebuilding it; ordinary RC-paired graphs leave it empty.
+        self.asymmetric_incoming = HashMap::new();
+        self.large_overlaps = std::mem::take(&mut self.large_overlaps)
+            .into_iter()
+            .filter_map(|((from, to), overlap)| {
+                let (new_from, new_to) = (remap[from as usize / 2], remap[to as usize / 2]);
+                (new_from != u32::MAX && new_to != u32::MAX)
+                    .then(|| ((2 * new_from + from % 2, 2 * new_to + to % 2), overlap))
+            })
+            .collect();
+        let mut old_handle = 0;
+        self.successors.retain_mut(|successors| {
+            let keep = remap[old_handle / 2] != u32::MAX;
+            old_handle += 1;
+            if keep {
+                // Rebuild a hub index only after changing its targets. Reuse
+                // the edge Vec, including its payload, throughout remapping.
+                successors.index = None;
+                successors.edges.retain_mut(|edge| {
+                    let new_target = remap[edge.target as usize / 2];
+                    if new_target == u32::MAX {
+                        false
+                    } else {
+                        edge.target = 2 * new_target + edge.target % 2;
+                        true
+                    }
+                });
+                if successors.edges.is_empty() {
+                    successors.edges = Vec::new();
+                } else if successors.edges.capacity()
+                    > successors.edges.len().saturating_mul(2).max(4)
+                {
+                    // Ordinary growing lists already satisfy this bound.
+                    // Release residual former-hub capacity without reallocating
+                    // every small successor list between k passes.
+                    successors.edges.shrink_to_fit();
+                }
+            }
+            keep
+        });
+        self.pending = true;
+        self.finish_build();
+        self.successors.shrink_to_fit();
     }
 
     fn remove_exception(&mut self, from: u32, to: u32) {
@@ -293,5 +348,101 @@ impl CompactAdjacency {
         self.successors[first + 1] = Successors::default();
         debug_assert!(!self.asymmetric_incoming.contains_key(&(first as u32)));
         debug_assert!(!self.asymmetric_incoming.contains_key(&((first + 1) as u32)));
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    fn rebuilt_reference(graph: &CompactAdjacency, remap: &[u32]) -> CompactAdjacency {
+        let mut rebuilt = CompactAdjacency::new();
+        for &id in remap {
+            if id != u32::MAX {
+                rebuilt.add_handle();
+                rebuilt.add_handle();
+            }
+        }
+        for (from, to, overlap) in graph.edges() {
+            if remap[from / 2] != u32::MAX && remap[to / 2] != u32::MAX {
+                rebuilt.append_arc(
+                    2 * remap[from / 2] as usize + from % 2,
+                    2 * remap[to / 2] as usize + to % 2,
+                    overlap,
+                );
+            }
+        }
+        rebuilt.finish_build();
+        rebuilt
+    }
+
+    #[test]
+    fn packing_matches_rebuild_with_hubs_asymmetry_and_large_overlaps() {
+        let mut graph = CompactAdjacency::new();
+        for _ in 0..100 {
+            graph.add_handle();
+        }
+        for target in 2..100 {
+            graph.append_arc(0, target, target + 1);
+            graph.append_arc(target ^ 1, 1, target + 1);
+        }
+        // Bulk duplicate semantics, an RC self arc, a circular pair, and an
+        // overlap that cannot fit in the ordinary four-byte edge field.
+        graph.append_arc(0, 6, 71);
+        graph.append_arc(6, 7, 7);
+        graph.append_arc(8, 8, 6);
+        graph.append_arc(9, 9, 6);
+        graph.append_arc(12, 18, u32::MAX as usize + 17);
+        graph.finish_build();
+        graph.remove_arc(3, 1);
+        let mut next = 0;
+        let remap: Vec<_> = (0..50)
+            .map(|id| {
+                if id % 3 == 2 {
+                    u32::MAX
+                } else {
+                    let mapped = next;
+                    next += 1;
+                    mapped
+                }
+            })
+            .collect();
+        let reference = rebuilt_reference(&graph, &remap);
+        let hub_edges = graph.successors[0].edges.as_ptr();
+        graph.pack(&remap);
+        assert_eq!(
+            graph.edges().collect::<Vec<_>>(),
+            reference.edges().collect::<Vec<_>>()
+        );
+        assert_eq!(graph.asymmetric_incoming, reference.asymmetric_incoming);
+        assert_eq!(graph.large_overlaps, reference.large_overlaps);
+        // A hub's edge payload is remapped in place rather than copied.
+        assert_eq!(graph.successors[0].edges.as_ptr(), hub_edges);
+        assert_eq!(
+            graph.overlap(2 * remap[6] as usize, 2 * remap[9] as usize),
+            Some(u32::MAX as usize + 17)
+        );
+        // Removal needs the rebuilt directed-incoming index to remain exact.
+        graph.remove_unitig(remap[1] as usize);
+        let mut reference = reference;
+        reference.remove_unitig(remap[1] as usize);
+        assert_eq!(
+            graph.edges().collect::<Vec<_>>(),
+            reference.edges().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn packing_empty_graph_drops_all_adjacency() {
+        let mut graph = CompactAdjacency::new();
+        graph.add_handle();
+        graph.add_handle();
+        graph.append_arc(0, 1, 4);
+        graph.finish_build();
+        graph.pack(&[u32::MAX]);
+        assert!(graph.successors.is_empty());
+        assert!(graph.asymmetric_incoming.is_empty());
+        assert!(graph.large_overlaps.is_empty());
+        assert_eq!(graph.successors.capacity(), 0);
     }
 }

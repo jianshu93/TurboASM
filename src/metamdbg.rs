@@ -21,6 +21,10 @@ use crate::metamdbg_adjacency::CompactAdjacency;
 use crate::metamdbg_keys::{KeyRef, KeyTable, PackedTokens};
 use crate::store::{GraphSketchSource, TokenRead};
 
+#[path = "metamdbg_endpoints.rs"]
+mod endpoints;
+use endpoints::EndpointOwners;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unitig {
     /// Linear spelling, including its closing k-1 overlap for a circular unitig.
@@ -188,6 +192,20 @@ impl UnitigGraph {
             output_reverse: Vec::new(),
         }
     }
+    pub(crate) fn with_capacity(k: usize, spacing: f64, nodes: usize) -> Self {
+        let handles = nodes.checked_mul(2).expect("unitig handle count overflow");
+        assert!(
+            handles <= u32::MAX as usize,
+            "unitig graph exceeds u32 handle capacity"
+        );
+        let mut graph = Self::new(k, spacing);
+        graph.nodes.reserve_exact(nodes);
+        graph.primitive_spans.reserve_exact(nodes);
+        graph.metadata_lengths.reserve_exact(nodes);
+        graph.output_reverse.reserve_exact(nodes);
+        graph.graph.reserve_handles(handles);
+        graph
+    }
     pub fn alive_ids(&self) -> Vec<usize> {
         self.nodes
             .iter()
@@ -198,7 +216,7 @@ impl UnitigGraph {
     pub fn add_node(&mut self, mut node: Unitig) -> usize {
         let id = self.nodes.len();
         if node.members.is_empty() {
-            node.members.push(2 * id);
+            node.members = vec![2 * id];
         }
         node.abundances.sort_unstable();
         self.primitive_spans
@@ -561,9 +579,10 @@ impl UnitigGraph {
         changed
     }
     pub fn reset_members(&mut self) {
-        for id in self.alive_ids() {
-            self.nodes[id].as_mut().unwrap().members = vec![2 * id];
-            let n = self.nodes[id].as_ref().unwrap().tokens.len();
+        for (id, node) in self.nodes.iter_mut().enumerate() {
+            let Some(node) = node else { continue };
+            node.members = vec![2 * id];
+            let n = node.tokens.len();
             self.primitive_spans[id] = (n, n);
             self.metadata_lengths[id] = n;
             self.output_reverse[id] = false;
@@ -572,25 +591,41 @@ impl UnitigGraph {
     /// Native writeUnitigs renumbers surviving physical IDs between k passes.
     /// Keep their relative ordering while releasing removed vertices/slots.
     fn packed(mut self) -> Self {
-        let mut packed = Self::new(self.k, self.spacing);
-        let mut remap = vec![usize::MAX; self.nodes.len()];
-        for (id, slot) in self.nodes.iter_mut().enumerate() {
-            if let Some(mut node) = slot.take() {
-                node.members.clear();
-                remap[id] = packed.add_node(node);
-            }
-        }
-        for (from, to, overlap) in self.graph.edges() {
-            if remap[from / 2] != usize::MAX && remap[to / 2] != usize::MAX {
-                packed.graph.append_arc(
-                    2 * remap[from / 2] + from % 2,
-                    2 * remap[to / 2] + to % 2,
-                    overlap,
-                );
-            }
-        }
-        packed.finish_links();
-        packed
+        // Stable compaction reuses the existing node and arc allocations.
+        // Building a second graph here used to retain both adjacency payloads
+        // and both sets of node headers until packing had finished.
+        let mut remap = vec![u32::MAX; self.nodes.len()];
+        let (mut old_id, mut kept) = (0, 0);
+        self.nodes.retain_mut(|slot| {
+            let keep = if let Some(node) = slot {
+                remap[old_id] = u32::try_from(kept).expect("unitig graph exceeds u32 capacity");
+                // Match add_node's fresh-load state, rather than preserving
+                // constituent origins or metadata from the preceding pass.
+                node.members = vec![2 * kept];
+                node.abundances.sort_unstable();
+                self.primitive_spans[kept] = (node.tokens.len(), node.tokens.len());
+                self.metadata_lengths[kept] = node.tokens.len();
+                self.output_reverse[kept] = false;
+                kept += 1;
+                true
+            } else {
+                false
+            };
+            old_id += 1;
+            keep
+        });
+        self.graph.pack(&remap);
+        // Drop the remap before trimming the large header buffers. No second
+        // graph remains live if an allocator needs to move a shrinking buffer.
+        drop(remap);
+        self.nodes.shrink_to_fit();
+        self.primitive_spans.truncate(kept);
+        self.primitive_spans.shrink_to_fit();
+        self.metadata_lengths.truncate(kept);
+        self.metadata_lengths.shrink_to_fit();
+        self.output_reverse.truncate(kept);
+        self.output_reverse.shrink_to_fit();
+        self
     }
     pub fn edge_count(&self) -> usize {
         let (mut oriented, mut self_rc) = (0, 0);
@@ -621,6 +656,88 @@ impl UnitigGraph {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod graph_packing_tests {
+    use super::*;
+
+    fn rebuilt_reference(mut graph: UnitigGraph) -> UnitigGraph {
+        let mut packed = UnitigGraph::new(graph.k, graph.spacing);
+        let mut remap = vec![usize::MAX; graph.nodes.len()];
+        for (id, slot) in graph.nodes.iter_mut().enumerate() {
+            if let Some(mut node) = slot.take() {
+                node.members.clear();
+                remap[id] = packed.add_node(node);
+            }
+        }
+        for (from, to, overlap) in graph.graph.edges() {
+            if remap[from / 2] != usize::MAX && remap[to / 2] != usize::MAX {
+                packed.graph.append_arc(
+                    2 * remap[from / 2] + from % 2,
+                    2 * remap[to / 2] + to % 2,
+                    overlap,
+                );
+            }
+        }
+        packed.finish_links();
+        packed
+    }
+
+    #[test]
+    fn packing_preserves_load_order_and_resets_metadata_like_rebuild() {
+        let mut graph = UnitigGraph::new(3, 200.0);
+        for id in 0..12 {
+            graph.add_node(Unitig {
+                tokens: vec![7; id + 4].into(),
+                abundances: vec![1, 2, 3],
+                members: vec![2 * id, 2 * id + 8],
+                edge_node: id % 2 == 0,
+            });
+            graph.nodes[id].as_mut().unwrap().abundances.reverse();
+            graph.metadata_lengths[id] = 100 + id;
+            graph.primitive_spans[id] = (21, 28);
+            graph.output_reverse[id] = true;
+        }
+        for (from, to, overlap) in [(0, 4, 2), (4, 11, 1), (11, 18, 3), (20, 20, 2), (22, 23, 1)] {
+            graph.add_link(from, to, overlap);
+        }
+        for id in [1, 4, 8] {
+            graph.remove_node(id);
+        }
+        let reference = rebuilt_reference(graph.clone());
+        let packed = graph.packed();
+        assert_eq!(
+            serde_json::to_value(packed.snapshot()).unwrap(),
+            serde_json::to_value(reference.snapshot()).unwrap()
+        );
+        assert_eq!(packed.primitive_spans, reference.primitive_spans);
+        assert_eq!(packed.metadata_lengths, reference.metadata_lengths);
+        assert_eq!(packed.output_reverse, reference.output_reverse);
+        assert_eq!(packed.nodes.len(), 9);
+        packed.validate().unwrap();
+        for (id, node) in packed.nodes.iter().enumerate() {
+            assert_eq!(node.as_ref().unwrap().members, [2 * id]);
+        }
+    }
+
+    #[test]
+    fn packing_all_removed_releases_node_and_metadata_buffers() {
+        let mut graph = UnitigGraph::new(3, 200.0);
+        graph.add_node(Unitig {
+            tokens: vec![7; 4].into(),
+            abundances: vec![1],
+            members: Vec::new(),
+            edge_node: false,
+        });
+        graph.remove_node(0);
+        let packed = graph.packed();
+        assert!(packed.nodes.is_empty());
+        assert_eq!(packed.nodes.capacity(), 0);
+        assert_eq!(packed.primitive_spans.capacity(), 0);
+        assert_eq!(packed.metadata_lengths.capacity(), 0);
+        assert_eq!(packed.output_reverse.capacity(), 0);
     }
 }
 
@@ -716,6 +833,27 @@ fn record_graph_phase(
     let seconds = started.elapsed().as_secs_f64();
     log::debug!("k'={k} graph phase {name}: {seconds:.3}s");
     phases.insert(name.to_owned(), seconds);
+    record_graph_memory(k, name);
+}
+
+/// Report meaningful graph high-water increases at the phase that observed
+/// them, including temporary allocations already released at this boundary.
+pub(crate) fn record_graph_memory(k: usize, name: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REPORTED_PEAK: AtomicU64 = AtomicU64::new(0);
+    let peak = crate::pipeline::peak_rss_bytes();
+    let previous = REPORTED_PEAK.load(Ordering::Relaxed);
+    if peak.saturating_sub(previous) < 64 * 1024 * 1024 {
+        return;
+    }
+    REPORTED_PEAK.fetch_max(peak, Ordering::Relaxed);
+    if let Some(current) = crate::pipeline::current_rss_bytes() {
+        log::info!(
+            "Graph memory k'={k} after {name}: current RSS {:.3} GB; process peak RSS {:.3} GB",
+            current as f64 / 1e9,
+            peak as f64 / 1e9,
+        );
+    }
 }
 
 fn spill_graph_state<T: Serialize>(value: &T, scratch: &Path) -> Result<File> {
@@ -978,7 +1116,7 @@ impl MetaMdbg {
         );
         record_graph_phase(k, "compact_key_spellings", rebound, &mut phase_seconds);
         observer("raw_unitigs", &graph, &support)?;
-        let raw_unitigs = graph.alive_ids().len();
+        let raw_unitigs = graph.nodes.iter().filter(|node| node.is_some()).count();
         let raw_edges = graph.edge_count();
         record_graph_phase(k, "raw_graph_total", started, &mut phase_seconds);
         // Cleaning needs neither the exact support lookup nor a second copy of
@@ -1006,13 +1144,10 @@ impl MetaMdbg {
         let started = Instant::now();
         let mut selected = Vec::with_capacity(simplified.selected.len());
         let mut carry_spelled = Vec::with_capacity(simplified.selected.len());
-        let mut starts: HashMap<usize, Vec<(usize, char)>> = HashMap::new();
+        let mut starts = EndpointOwners::new();
         for (id, unitig) in simplified.selected.iter().enumerate() {
-            starts.entry(unitig.members[0]).or_default().push((id, '+'));
-            starts
-                .entry(*unitig.members.last().unwrap() ^ 1)
-                .or_default()
-                .push((id, '-'));
+            starts.insert(unitig.members[0], id, '+');
+            starts.insert(*unitig.members.last().unwrap() ^ 1, id, '-');
         }
         let mut selected_links = std::collections::BTreeSet::new();
         for (id, unitig) in simplified.selected.iter().enumerate() {
@@ -1021,10 +1156,8 @@ impl MetaMdbg {
                 (unitig.members[0] ^ 1, '-'),
             ] {
                 for next in graph.neighbors(end, Direction::Outgoing) {
-                    if let Some(targets) = starts.get(&next) {
-                        for &(target, target_orientation) in targets {
-                            selected_links.insert((id, orientation, target, target_orientation));
-                        }
+                    for (target, target_orientation) in starts.owners(next) {
+                        selected_links.insert((id, orientation, target, target_orientation));
                     }
                 }
             }
@@ -1643,6 +1776,10 @@ fn inherited_abundance_view(key: KeyRef<'_>, previous_k: usize, prior: &KeyTable
 /// The reference compares (out[0] << 64) | out[1]. This remains an ordering
 /// hash; graph identity always uses the complete token sequence.
 pub(crate) fn native_unitig_hash(tokens: &[u64]) -> u128 {
+    native_unitig_hash_view(KeyRef::from_slice(tokens))
+}
+
+pub(crate) fn native_unitig_hash_view(tokens: KeyRef<'_>) -> u128 {
     const C1: u64 = 0x87c37b91114253d5;
     const C2: u64 = 0x4cf5ad432745937f;
     fn fmix(mut value: u64) -> u64 {
@@ -1652,17 +1789,19 @@ pub(crate) fn native_unitig_hash(tokens: &[u64]) -> u128 {
         value = value.wrapping_mul(0xc4ceb9fe1a85ec53);
         value ^ (value >> 33)
     }
-    let wide = tokens.iter().any(|&token| token > u32::MAX as u64);
+    let wide = tokens.iter().any(|token| token > u32::MAX as u64);
     let stride = if wide { 2 } else { 4 };
     let mut a = 0u64;
     let mut b = 0u64;
     let mut offset = 0;
     while tokens.len() - offset >= stride {
-        let block = &tokens[offset..offset + stride];
         let (first, second) = if wide {
-            (block[0], block[1])
+            (tokens.token(offset), tokens.token(offset + 1))
         } else {
-            (block[0] | (block[1] << 32), block[2] | (block[3] << 32))
+            (
+                tokens.token(offset) | (tokens.token(offset + 1) << 32),
+                tokens.token(offset + 2) | (tokens.token(offset + 3) << 32),
+            )
         };
         a ^= first.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
         a = a
@@ -1678,15 +1817,20 @@ pub(crate) fn native_unitig_hash(tokens: &[u64]) -> u128 {
             .wrapping_add(0x38495ab5);
         offset += stride;
     }
-    let tail = &tokens[offset..];
+    let tail = tokens.slice(offset, tokens.len());
     if !wide && tail.len() == 3 {
-        b ^= tail[2].wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        b ^= tail
+            .token(2)
+            .wrapping_mul(C2)
+            .rotate_left(33)
+            .wrapping_mul(C1);
     }
-    if let Some(&first) = tail.first() {
+    if !tail.is_empty() {
+        let first = tail.token(0);
         let first = if wide {
             first
         } else {
-            first | (tail.get(1).copied().unwrap_or(0) << 32)
+            first | (if tail.len() > 1 { tail.token(1) } else { 0 } << 32)
         };
         a ^= first.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
     }

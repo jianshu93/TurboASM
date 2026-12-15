@@ -5,7 +5,7 @@
 //! the group's Cartesian product before compaction wastes both RAM and work.
 //! Endpoint records are partitioned on disk, exact tokens resolve hash ties,
 //! and only compacted-unitig links are expanded into the graph.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use crate::graph::{PartitionFiles, load_array_key_partition, token_hash};
-use crate::metamdbg::{Unitig, UnitigGraph, native_initial_spelling, native_unitig_hash};
-use crate::metamdbg_keys::KeyTable;
+use crate::metamdbg::{Unitig, UnitigGraph, native_initial_spelling, native_unitig_hash_view};
+use crate::metamdbg_keys::{KeyTable, PackedTokens};
 
 const NONE: u32 = u32::MAX;
 type Endpoint = [u64; 2]; // canonical endpoint hash, oriented canonical-key handle
@@ -89,6 +89,7 @@ fn phase(k: usize, name: &str, started: Instant, phases: &mut BTreeMap<String, f
     let seconds = started.elapsed().as_secs_f64();
     log::debug!("k'={k} graph phase {name}: {seconds:.3}s");
     phases.insert(name.to_owned(), seconds);
+    crate::metamdbg::record_graph_memory(k, name);
 }
 
 fn partition_endpoints(
@@ -256,8 +257,10 @@ fn component_roots(unique: &[AtomicU32], count: usize) -> Vec<u32> {
 }
 
 struct InitialUnitig {
-    tokens: Vec<u64>,
-    handles: Vec<usize>,
+    tokens: PackedTokens,
+    abundances: Box<[u32]>,
+    first: u32,
+    reverse_first: u32,
 }
 
 fn walk_unitig(keys: &Keys<'_>, unique: &[AtomicU32], id: u32) -> InitialUnitig {
@@ -303,7 +306,21 @@ fn walk_unitig(keys: &Keys<'_>, unique: &[AtomicU32], id: u32) -> InitialUnitig 
             .map(|&h| keys.token(h as u32, keys.k - 1)),
     );
     native_initial_spelling(&mut tokens, &mut handles, circular, keys.k);
-    InitialUnitig { tokens, handles }
+    // Keep only the packed spelling, final abundance payload and endpoints
+    // while all walks wait for deterministic sorting. The full usize handle
+    // path and wide temporary spelling are local to this worker's walk.
+    let first = handles[0] as u32;
+    let reverse_first = *handles.last().unwrap() as u32 ^ 1;
+    let abundances = handles
+        .iter()
+        .map(|&h| keys.table.abundance_at(keys.order[h / 2] as usize))
+        .collect();
+    InitialUnitig {
+        tokens: tokens.into(),
+        abundances,
+        first,
+        reverse_first,
+    }
 }
 
 fn add_group_links(
@@ -395,7 +412,7 @@ pub(crate) fn compact_initial_graph(
         .into_par_iter()
         .map(|id| walk_unitig(&keys, &unique, id))
         .collect();
-    unitigs.par_sort_by_cached_key(|path| native_unitig_hash(&path.tokens));
+    unitigs.par_sort_by_cached_key(|path| native_unitig_hash_view(path.tokens.view()));
     phase(k, "compact_unitig_walk", time, phases);
 
     // Reuse the successor allocation for dense start ownership. The only
@@ -404,22 +421,18 @@ pub(crate) fn compact_initial_graph(
         .par_iter()
         .for_each(|v| v.store(NONE, AtomicOrdering::Relaxed));
     let mut ambiguous: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut graph = UnitigGraph::new(k, spacing);
+    let mut graph = UnitigGraph::with_capacity(k, spacing, unitigs.len());
     for path in unitigs {
-        let first = path.handles[0] as u32;
-        let reverse_first = *path.handles.last().context("empty initial unitig")? as u32 ^ 1;
-        let abundances = path
-            .handles
-            .iter()
-            .map(|&h| support.abundance_at(keys.order[h / 2] as usize))
-            .collect();
         let id = graph.add_node(Unitig {
-            tokens: path.tokens.into(),
-            abundances,
+            tokens: path.tokens,
+            abundances: path.abundances.into_vec(),
             members: Vec::new(),
             edge_node: false,
         });
-        for (handle, owner) in [(first, 2 * id as u32), (reverse_first, 2 * id as u32 + 1)] {
+        for (handle, owner) in [
+            (path.first, 2 * id as u32),
+            (path.reverse_first, 2 * id as u32 + 1),
+        ] {
             let old = unique[handle as usize].load(AtomicOrdering::Relaxed);
             if old == NONE {
                 unique[handle as usize].store(owner, AtomicOrdering::Relaxed);

@@ -649,7 +649,11 @@ impl KeyTable {
             .map(KeyRef::len)
             .sum();
         words.reserve_exact(path_words);
-        let mut starts = vec![u64::MAX; self.entries.len()];
+        // Live entries are the only entries reachable through `index`. Reuse
+        // their DEAD bit to mark relocation into the new arena; removed entries
+        // already carry that bit, but cannot occur in a collision chain. This
+        // avoids an additional u64 start for every table slot while both
+        // spelling arenas and the raw graph are resident.
         for path in paths {
             if path.len() < self.k {
                 continue;
@@ -657,27 +661,54 @@ impl KeyTable {
             let base = words.push(path);
             for (offset, window) in path.windows(self.k).enumerate() {
                 let view = window.canonicalized();
-                if let Some(i) = self.find_view(view) {
-                    if starts[i] == u64::MAX {
-                        let reverse = window.iter().rev().cmp(window.iter()).is_lt();
-                        starts[i] = (base + offset as u64) | if reverse { REVERSE } else { 0 };
+                let mut at = self
+                    .index
+                    .get(&fingerprint_words(view))
+                    .copied()
+                    .unwrap_or(NONE);
+                while at != NONE {
+                    let entry = self.entries[at as usize];
+                    // A chain can contain both relocated and original keys.
+                    // Always compare full spellings, including after a hash
+                    // collision or when a path presents the same key again.
+                    let source = if entry.start & DEAD != 0 {
+                        &words
+                    } else {
+                        &self.words
+                    };
+                    if source.view(entry.start, self.k) == view {
+                        if entry.start & DEAD == 0 {
+                            let reverse = window.iter().rev().cmp(window.iter()).is_lt();
+                            self.entries[at as usize].start =
+                                (base + offset as u64) | if reverse { REVERSE } else { 0 } | DEAD;
+                        }
+                        break;
                     }
+                    at = entry.next;
                 }
             }
         }
-        for id in self.live_ids() {
-            let i = id as usize;
-            if starts[i] == u64::MAX {
-                starts[i] = words.push(self.key_view(i));
-            }
-        }
-        for (i, entry) in self.entries.iter_mut().enumerate() {
+        // Unbound live entries alone still have a clear DEAD bit. Append their
+        // fallbacks in stable entry order, preserving the historical layout.
+        for entry in &mut self.entries {
             if entry.start & DEAD == 0 {
-                entry.start = starts[i];
+                entry.start = words.push(self.words.view(entry.start, self.k)) | DEAD;
             }
         }
-        words.shrink_to_fit();
+        // Clear the temporary marker only on live collision chains. Removed
+        // slots retain their DEAD marker, stored offset and stable IDs.
+        for &head in self.index.values() {
+            let mut at = head;
+            while at != NONE {
+                let entry = &mut self.entries[at as usize];
+                entry.start &= !DEAD;
+                at = entry.next;
+            }
+        }
+        // Release the original arena before shrink_to_fit can allocate a
+        // smaller replacement, avoiding three overlapping spelling buffers.
         self.words = words;
+        self.words.shrink_to_fit();
         self.entries.shrink_to_fit();
     }
 }
@@ -756,4 +787,147 @@ fn fingerprint(tokens: KeyRef<'_>) -> u128 {
     a = a.wrapping_add(b);
     b = b.wrapping_add(a);
     (u128::from(a) << 64) | u128::from(b)
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+
+    // Historical implementation is an independent oracle for first-window
+    // selection, fallback ordering, dead slots and serialized table layout.
+    fn rebind_with_start_array(table: &mut KeyTable, paths: &[Vec<u64>]) {
+        let mut words = PackedWords::new(table.words.width());
+        words.reserve_exact(
+            paths
+                .iter()
+                .filter(|p| p.len() >= table.k)
+                .map(Vec::len)
+                .sum(),
+        );
+        let mut starts = vec![u64::MAX; table.entries.len()];
+        for path in paths {
+            if path.len() < table.k {
+                continue;
+            }
+            let base = words.push(KeyRef::from_slice(path));
+            for (offset, window) in path.windows(table.k).enumerate() {
+                if let Some(i) = table.find_view(KeyRef::canonical(window)) {
+                    if starts[i] == u64::MAX {
+                        let reverse = window.iter().rev().cmp(window.iter()).is_lt();
+                        starts[i] = (base + offset as u64) | if reverse { REVERSE } else { 0 };
+                    }
+                }
+            }
+        }
+        for id in table.live_ids() {
+            let i = id as usize;
+            if starts[i] == u64::MAX {
+                starts[i] = words.push(table.key_view(i));
+            }
+        }
+        for (i, entry) in table.entries.iter_mut().enumerate() {
+            if entry.start & DEAD == 0 {
+                entry.start = starts[i];
+            }
+        }
+        table.words = words;
+    }
+
+    fn compare_rebinding(table: KeyTable, paths: &[Vec<u64>]) {
+        let before: Vec<_> = table
+            .iter()
+            .map(|(key, value)| (key.to_vec(), *value))
+            .collect();
+        let mut expected = table.clone();
+        rebind_with_start_array(&mut expected, paths);
+        let mut actual = table;
+        actual.rebind_paths(paths.iter().map(Vec::as_slice));
+        assert_eq!(
+            bincode::serialize(&actual).unwrap(),
+            bincode::serialize(&expected).unwrap()
+        );
+        for (key, value) in &before {
+            assert_eq!(actual.get(key), Some(value));
+        }
+        assert_eq!(actual.live_ids().count(), before.len());
+        // The markers must also be cleared for a second rebinding and for
+        // retained/removed keys to participate in the next graph pass.
+        actual.retain(|key, _| key.token(0) % 3 != 0);
+        expected.retain(|key, _| key.token(0) % 3 != 0);
+        actual.rebind_paths(paths.iter().rev().map(Vec::as_slice));
+        rebind_with_start_array(
+            &mut expected,
+            &paths.iter().rev().cloned().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            bincode::serialize(&actual).unwrap(),
+            bincode::serialize(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn relocation_matches_old_layout_for_repeated_reversed_and_missing_keys() {
+        for token_bytes in [4, 8] {
+            let mut table = KeyTable::new(5, token_bytes);
+            let mut state = 731u64;
+            let mut paths = Vec::new();
+            for _ in 0..32 {
+                let path: Vec<_> = (0..37)
+                    .map(|_| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        if token_bytes == 4 { state % 127 } else { state }
+                    })
+                    .collect();
+                for (i, window) in path.windows(5).enumerate() {
+                    if i % 3 != 0 {
+                        table.insert_view(KeyRef::canonical(window), i as u32);
+                    }
+                }
+                paths.push(path);
+            }
+            table.retain(|_, value| *value % 7 != 0);
+            // Omit some source paths so surviving keys require fallbacks.
+            paths.truncate(20);
+            paths.push(paths[0].iter().rev().copied().collect());
+            paths.push(paths[1].clone());
+            paths.push(Vec::new());
+            paths.push(vec![1, 2]);
+            compare_rebinding(table, &paths);
+        }
+    }
+
+    #[test]
+    fn collision_chain_compares_both_original_and_relocated_arenas() {
+        let mut table = KeyTable::new(3, 4);
+        let first = [1, 2, 3];
+        let second = [4, 5, 6];
+        table.insert_slice(&first, 11);
+        table.insert_slice(&second, 12);
+        table.insert_slice(&[7, 8, 9], 13);
+        table.retain(|_, value| *value != 13);
+        // Force an exact-lookup collision for first: the chain must compare
+        // second in the new arena before finding first in the original arena.
+        table
+            .index
+            .insert(fingerprint_words(KeyRef::from_slice(&first)), 1);
+        table.entries[1].next = 0;
+        compare_rebinding(
+            table,
+            &[
+                second.to_vec(),
+                first.to_vec(),
+                first.iter().rev().copied().collect(),
+            ],
+        );
+    }
+
+    #[test]
+    fn relocation_handles_empty_inputs_and_new_arena_width_promotion() {
+        compare_rebinding(KeyTable::new(3, 4), &[Vec::new(), vec![1, 2]]);
+        let mut table = KeyTable::new(3, 4);
+        table.insert_slice(&[1, 2, 3], 5);
+        table.insert_slice(&[4, 5, 6], 6);
+        compare_rebinding(table.clone(), &[]);
+        compare_rebinding(table, &[vec![u64::MAX, 1, 2, 3, u64::MAX], vec![3, 2, 1]]);
+    }
 }
