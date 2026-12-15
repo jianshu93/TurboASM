@@ -529,11 +529,12 @@ fn assemble_graph(
     let mut iterations = Vec::new();
     for k in c.k_min..=last_k {
         let begin = Instant::now();
-        let pass = engine.advance_observed_with_exports(
+        let pass = engine.advance_observed_with_outputs(
             source,
             k,
             scratch,
             k == initial_k || c.keep_intermediates,
+            k == last_k,
             |phase, _, support| {
                 if k == initial_k && phase == "raw_unitigs" {
                     write_initial_abundances(&scratch.join("initial-repeat-keys.bin"), k, support)?;

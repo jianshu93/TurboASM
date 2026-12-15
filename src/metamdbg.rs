@@ -30,8 +30,10 @@ pub struct Unitig {
     /// Linear spelling, including its closing k-1 overlap for a circular unitig.
     pub tokens: PackedTokens,
     /// Sorted, one abundance per constituent graph position.
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     pub abundances: Vec<u32>,
     /// Oriented pre-filter unitig handles, retained through recompaction.
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     pub members: Vec<usize>,
     pub edge_node: bool,
 }
@@ -55,12 +57,16 @@ impl Unitig {
 pub struct UnitigGraph {
     pub k: usize,
     pub spacing: f64,
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     pub nodes: Vec<Option<Unitig>>,
     graph: CompactAdjacency,
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     primitive_spans: Vec<(usize, usize)>,
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     metadata_lengths: Vec<usize>,
     /// Native _isReversed for the most recent merge traversal. Physical token
     /// storage remains forward, but dumpUnitigs emits _unitigMerge as stored.
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     output_reverse: Vec<bool>,
 }
 
@@ -767,7 +773,10 @@ pub struct MetaContig {
 /// and their established JSON/binary formats.
 #[derive(Clone, Debug)]
 struct StoredContig {
+    // One spelling serves both next-pass discovery and public output. Circular
+    // carry paths keep closing context beyond the exported prefix.
     tokens: PackedTokens,
+    export_len: usize,
     coverage: f64,
     circular: bool,
     extend_left: bool,
@@ -775,9 +784,35 @@ struct StoredContig {
     source_k: usize,
 }
 impl StoredContig {
+    fn from_spelling(
+        mut tokens: PackedTokens,
+        coverage: f64,
+        circular: bool,
+        extend_left: bool,
+        extend_right: bool,
+        source_k: usize,
+    ) -> Self {
+        let export_len = if circular {
+            tokens.len().saturating_sub(source_k - 1)
+        } else {
+            tokens.len()
+        };
+        if circular && tokens.len() > source_k {
+            tokens.push(tokens.token(source_k - 1));
+        }
+        Self {
+            tokens,
+            export_len,
+            coverage,
+            circular,
+            extend_left,
+            extend_right,
+            source_k,
+        }
+    }
     fn export(&self) -> MetaContig {
         MetaContig {
-            tokens: self.tokens.to_vec(),
+            tokens: self.tokens.view().slice(0, self.export_len).to_vec(),
             coverage: self.coverage,
             circular: self.circular,
             extend_left: self.extend_left,
@@ -786,8 +821,10 @@ impl StoredContig {
         }
     }
     fn into_export(self) -> MetaContig {
+        let mut tokens = self.tokens;
+        tokens.truncate(self.export_len);
         MetaContig {
-            tokens: self.tokens.into_vec(),
+            tokens: tokens.into_vec(),
             coverage: self.coverage,
             circular: self.circular,
             extend_left: self.extend_left,
@@ -800,6 +837,104 @@ impl StoredContig {
 /// Oriented adjacency between exported minimizer-space contigs. Coordinates
 /// refer to `finish()` order, including the archived short components.
 pub type ContigLink = (usize, char, usize, char);
+
+/// Oriented selected-contig handles preserve the tuple's lexical order while
+/// using eight bytes per link. Public link coordinates remain unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PackedContigLink(u32, u32);
+impl PackedContigLink {
+    fn new(from: usize, reverse_from: bool, to: usize, reverse_to: bool) -> Self {
+        fn handle(id: usize, reverse: bool) -> u32 {
+            let id = u32::try_from(id).expect("selected contig ID exceeds u32 capacity");
+            id.checked_mul(2)
+                .and_then(|value| value.checked_add(u32::from(reverse)))
+                .expect("selected contig exceeds oriented-handle capacity")
+        }
+        Self(handle(from, reverse_from), handle(to, reverse_to))
+    }
+    fn export(self, offset: usize) -> ContigLink {
+        (
+            self.0 as usize / 2 + offset,
+            if self.0 & 1 == 0 { '+' } else { '-' },
+            self.1 as usize / 2 + offset,
+            if self.1 & 1 == 0 { '+' } else { '-' },
+        )
+    }
+}
+
+#[cfg(test)]
+mod export_refine_tests {
+    use super::*;
+
+    #[test]
+    fn shared_carry_spelling_matches_previous_linear_and_circular_exports() {
+        for k in 2..=9 {
+            for len in 0..=3 * k {
+                for circular in [false, true] {
+                    for wide in [false, true] {
+                        let original: Vec<u64> = (0..len)
+                            .map(|i| i as u64 + if wide { 1 << 40 } else { 0 })
+                            .collect();
+                        let mut old_carry = original.clone();
+                        if circular && old_carry.len() > k {
+                            old_carry.push(old_carry[k - 1]);
+                        }
+                        let mut old_export = original.clone();
+                        if circular {
+                            old_export.truncate(old_export.len().saturating_sub(k - 1));
+                        }
+                        let stored = StoredContig::from_spelling(
+                            original.into(),
+                            3.5,
+                            circular,
+                            !circular,
+                            !circular,
+                            k,
+                        );
+                        assert_eq!(stored.tokens.to_vec(), old_carry);
+                        let exported = stored.export();
+                        assert_eq!(exported.tokens, old_export);
+                        assert_eq!(exported.coverage, 3.5);
+                        assert_eq!(exported.circular, circular);
+                        assert_eq!(exported.source_k, k);
+                        assert_eq!(stored.into_export().tokens, old_export);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_link_sort_and_dedup_match_tuple_tree_order() {
+        let mut reference = std::collections::BTreeSet::new();
+        let mut packed = Vec::new();
+        let mut state = 123456789u64;
+        for _ in 0..50_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = (state >> 32) as usize % 500;
+            let b = state as usize % 100;
+            let ar = state & 1 != 0;
+            let br = state & 2 != 0;
+            reference.insert((a, if ar { '-' } else { '+' }, b, if br { '-' } else { '+' }));
+            packed.push(PackedContigLink::new(a, ar, b, br));
+        }
+        packed.sort_unstable();
+        packed.dedup();
+        assert_eq!(
+            packed
+                .iter()
+                .map(|&link| link.export(0))
+                .collect::<Vec<_>>(),
+            reference.into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(std::mem::size_of::<PackedContigLink>(), 8);
+        let maximum = u32::MAX as usize / 2;
+        assert_eq!(
+            PackedContigLink::new(maximum, true, maximum, false).export(7),
+            (maximum + 7, '-', maximum + 7, '+')
+        );
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaGraphStats {
@@ -877,8 +1012,7 @@ pub struct MetaMdbg {
     base: Option<UnitigGraph>,
     prior: KeyTable,
     selected: Vec<StoredContig>,
-    selected_links: Vec<ContigLink>,
-    carry_spelled: Vec<PackedTokens>,
+    selected_links: Vec<PackedContigLink>,
     archived: Vec<MetaContig>,
 }
 
@@ -903,7 +1037,6 @@ impl MetaMdbg {
             prior,
             selected: Vec::new(),
             selected_links: Vec::new(),
-            carry_spelled: Vec::new(),
             archived: Vec::new(),
         })
     }
@@ -930,7 +1063,7 @@ impl MetaMdbg {
         let links = self
             .selected_links
             .iter()
-            .map(|&(a, ao, b, bo)| (a + offset, ao, b + offset, bo))
+            .map(|&link| link.export(offset))
             .collect();
         (self.finish(), links)
     }
@@ -944,14 +1077,13 @@ impl MetaMdbg {
             selected_links,
             base,
             prior,
-            carry_spelled,
             ..
         } = self;
-        drop((base, prior, carry_spelled));
+        drop((base, prior));
         let offset = contigs.len();
         let links = selected_links
             .into_iter()
-            .map(|(a, ao, b, bo)| (a + offset, ao, b + offset, bo))
+            .map(|link| link.export(offset))
             .collect();
         contigs.extend(selected.into_iter().map(StoredContig::into_export));
         (contigs, links)
@@ -988,6 +1120,20 @@ impl MetaMdbg {
         k: usize,
         scratch: &Path,
         export_contigs: bool,
+        observer: impl FnMut(&str, &UnitigGraph, &KeyTable) -> Result<()>,
+    ) -> Result<MetaPass> {
+        self.advance_observed_with_outputs(source, k, scratch, export_contigs, true, observer)
+    }
+
+    /// Output links do not feed the next graph pass. Assembly callers can
+    /// request them only at the final pass; the existing API retains links.
+    pub fn advance_observed_with_outputs(
+        &mut self,
+        source: &impl GraphSketchSource,
+        k: usize,
+        scratch: &Path,
+        export_contigs: bool,
+        export_links: bool,
         mut observer: impl FnMut(&str, &UnitigGraph, &KeyTable) -> Result<()>,
     ) -> Result<MetaPass> {
         ensure!(
@@ -1002,23 +1148,27 @@ impl MetaMdbg {
             .tempdir_in(scratch)?;
         let mut phase_seconds = std::collections::BTreeMap::new();
         if k > 8 {
-            for (contig, spelled) in self.selected.iter().zip(&self.carry_spelled) {
-                if spelled.len() < k
-                    && inherited_abundance_view(spelled.view(), k - 1, &self.prior) > 1
+            for contig in &self.selected {
+                if contig.tokens.len() < k
+                    && inherited_abundance_view(contig.tokens.view(), k - 1, &self.prior) > 1
                 {
                     self.archived.push(contig.export());
                 }
             }
         }
-        // Only the independently spelled carry paths feed key discovery.
-        // Selected output records/links are obsolete after archival above.
-        self.selected = Vec::new();
+        // The selected records also own the next-pass carry spellings. Keep
+        // their single payload until key discovery, but release obsolete links.
         self.selected_links = Vec::new();
         if k <= self.config.first_k + 1 {
             // The second initial pass rebuilds from keys, not old topology.
             // Later multiplex passes still need self.base and consume it below.
             self.base = None;
         }
+        // Defer table buffer replacement until the prior export temporaries
+        // are gone (and k'5 has released the entire previous raw graph).
+        let shrink_started = Instant::now();
+        self.prior.shrink_buffers();
+        record_graph_phase(k, "prior_buffer_shrink", shrink_started, &mut phase_seconds);
         log::debug!(
             "k'={k}: preparing graph keys with {} disk partitions for the first two passes and {} workers",
             self.config.partitions,
@@ -1030,7 +1180,7 @@ impl MetaMdbg {
         // and carry spellings. Release them before constructing/cleaning the
         // next graph, as native does.
         self.prior = KeyTable::new(k, support.token_bytes());
-        self.carry_spelled = Vec::new();
+        self.selected = Vec::new();
         let started = Instant::now();
         let mut rescued_nodes = 0;
         if self.current_k.is_none() && self.config.min_abundance <= 1 {
@@ -1116,8 +1266,25 @@ impl MetaMdbg {
         );
         record_graph_phase(k, "compact_key_spellings", rebound, &mut phase_seconds);
         observer("raw_unitigs", &graph, &support)?;
-        let raw_unitigs = graph.nodes.iter().filter(|node| node.is_some()).count();
+        let (raw_unitigs, spelling_bytes, abundance_bytes, member_bytes) =
+            graph.nodes.iter().flatten().fold(
+                (0usize, 0usize, 0usize, 0usize),
+                |(count, tokens, abundances, members), node| {
+                    (
+                        count + 1,
+                        tokens + node.tokens.payload_bytes(),
+                        abundances + node.abundances.capacity() * std::mem::size_of::<u32>(),
+                        members + node.members.capacity() * std::mem::size_of::<usize>(),
+                    )
+                },
+            );
         let raw_edges = graph.edge_count();
+        log::info!(
+            "k'={k} raw graph: {key_count} keys, {raw_unitigs} physical unitigs / {} node capacity, {raw_edges} bidirected links; {spelling_bytes} logical spelling bytes, {abundance_bytes} abundance / {member_bytes} member allocated bytes",
+            graph.nodes.capacity(),
+        );
+        graph.graph.log_storage(k, "raw");
+        support.log_storage(k, "raw");
         record_graph_phase(k, "raw_graph_total", started, &mut phase_seconds);
         // Cleaning needs neither the exact support lookup nor a second copy of
         // the raw graph. Save both, then consume the only resident topology.
@@ -1141,77 +1308,103 @@ impl MetaMdbg {
         let graph: UnitigGraph = restore_graph_state(raw_backup)?;
         let mut support: KeyTable = restore_graph_state(support_backup)?;
         record_graph_phase(k, "raw_state_restore", started, &mut phase_seconds);
+        log::info!(
+            "k'={k} restored graph node storage: {} / {} nodes (length / capacity)",
+            graph.nodes.len(),
+            graph.nodes.capacity()
+        );
+        support.log_storage(k, "restored");
         let started = Instant::now();
-        let mut selected = Vec::with_capacity(simplified.selected.len());
-        let mut carry_spelled = Vec::with_capacity(simplified.selected.len());
-        let mut starts = EndpointOwners::new();
-        for (id, unitig) in simplified.selected.iter().enumerate() {
-            starts.insert(unitig.members[0], id, '+');
-            starts.insert(*unitig.members.last().unwrap() ^ 1, id, '-');
-        }
-        let mut selected_links = std::collections::BTreeSet::new();
-        for (id, unitig) in simplified.selected.iter().enumerate() {
-            for (end, orientation) in [
-                (*unitig.members.last().unwrap(), '+'),
-                (unitig.members[0] ^ 1, '-'),
-            ] {
-                for next in graph.neighbors(end, Direction::Outgoing) {
-                    for (target, target_orientation) in starts.owners(next) {
-                        selected_links.insert((id, orientation, target, target_orientation));
+        let links_started = Instant::now();
+        let mut selected_links = Vec::new();
+        if export_links {
+            let mut starts = EndpointOwners::new();
+            for (id, unitig) in simplified.selected.iter().enumerate() {
+                starts.insert(unitig.members[0], id, '+');
+                starts.insert(*unitig.members.last().unwrap() ^ 1, id, '-');
+            }
+            for (id, unitig) in simplified.selected.iter().enumerate() {
+                for (end, orientation) in [
+                    (*unitig.members.last().unwrap(), '+'),
+                    (unitig.members[0] ^ 1, '-'),
+                ] {
+                    for next in graph.neighbors(end, Direction::Outgoing) {
+                        for (target, target_orientation) in starts.owners(next) {
+                            selected_links.push(PackedContigLink::new(
+                                id,
+                                orientation == '-',
+                                target,
+                                target_orientation == '-',
+                            ));
+                        }
                     }
                 }
             }
+            drop(starts);
+            selected_links.sort_unstable();
+            selected_links.dedup();
         }
-        drop(starts);
+        log::info!(
+            "k'={k} selected links: {} retained (requested={export_links})",
+            selected_links.len()
+        );
+        record_graph_phase(k, "selected_links", links_started, &mut phase_seconds);
         // Start from the actual previous-key table; omitted bubble members do
         // not silently acquire a new tombstone. Native loadRefinedAbundances
         // overwrites only members represented in selected unitigs.
         // loadRefinedAbundances skips abundance-one records before applying
         // selected unitig refinements to the previous-key lookup.
-        support.retain(|_, abundance| *abundance != 1);
-        for unitig in simplified.selected {
-            let mut abundance = unitig.abundance.ceil() as u32;
-            let circular_increment = usize::from(unitig.circular && unitig.nb_minimizers > k);
-            if (unitig.nb_minimizers + circular_increment).saturating_sub(k - 1) > k {
-                abundance = abundance.max(2);
-            }
-            for &member in &unitig.members {
-                let base = graph.nodes[member / 2]
-                    .as_ref()
-                    .expect("selected base unitig");
-                for key in base.tokens.windows(k) {
-                    let key = key.canonicalized();
-                    if abundance == 1 {
-                        if let Some(value) = support.get_mut_view(key) {
-                            *value = 0;
-                        }
-                    } else {
-                        support.insert_view(key, abundance);
+        // Update original singleton slots in place. Untouched singletons are
+        // removed after refinement; removing them first appended revived keys
+        // and could regrow an entire restored entry/spelling allocation.
+        let refinement_started = Instant::now();
+        let selected: Vec<_> = simplified
+            .selected
+            .into_iter()
+            .map(|unitig| {
+                let mut abundance = unitig.abundance.ceil() as u32;
+                let circular_increment = usize::from(unitig.circular && unitig.nb_minimizers > k);
+                if (unitig.nb_minimizers + circular_increment).saturating_sub(k - 1) > k {
+                    abundance = abundance.max(2);
+                }
+                for &member in &unitig.members {
+                    let base = graph.nodes[member / 2]
+                        .as_ref()
+                        .expect("selected base unitig");
+                    for key in base.tokens.windows(k) {
+                        let key = key.canonicalized();
+                        support.refine_abundance_view(key, abundance);
                     }
                 }
-            }
-            let mut spelled = unitig.tokens.clone();
-            if unitig.circular && spelled.len() > k {
-                spelled.push(spelled.token(k - 1));
-            }
-            carry_spelled.push(spelled);
-            let mut tokens = unitig.tokens;
-            if unitig.circular {
-                tokens.truncate(tokens.len().saturating_sub(k - 1));
-            }
-            let first = *unitig.members.first().expect("selected member");
-            let last = *unitig.members.last().unwrap();
-            selected.push(StoredContig {
-                tokens,
-                coverage: unitig.abundance,
-                circular: unitig.circular,
-                extend_left: !unitig.circular && !graph.has_neighbors(first, Direction::Incoming),
-                extend_right: !unitig.circular && !graph.has_neighbors(last, Direction::Outgoing),
-                source_k: k,
-            });
-        }
+                let first = *unitig.members.first().expect("selected member");
+                let last = *unitig.members.last().unwrap();
+                StoredContig::from_spelling(
+                    unitig.tokens,
+                    unitig.abundance,
+                    unitig.circular,
+                    !unitig.circular && !graph.has_neighbors(first, Direction::Incoming),
+                    !unitig.circular && !graph.has_neighbors(last, Direction::Outgoing),
+                    k,
+                )
+            })
+            .collect();
+        support.retain(|_, abundance| *abundance != 1);
+        record_graph_phase(
+            k,
+            "selected_refinement",
+            refinement_started,
+            &mut phase_seconds,
+        );
         observer("refined_abundances", &graph, &support)?;
+        let compact_started = Instant::now();
         support.compact_entries();
+        record_graph_phase(
+            k,
+            "refined_key_compaction",
+            compact_started,
+            &mut phase_seconds,
+        );
+        support.log_storage(k, "refined");
         log::debug!(
             "k'={k}: exact packed key table: {} keys, {} spelling-payload bytes, {}-byte tokens",
             support.len(),
@@ -1222,8 +1415,7 @@ impl MetaMdbg {
         self.base = Some(graph);
         self.current_k = Some(k);
         self.selected = selected;
-        self.selected_links = selected_links.into_iter().collect();
-        self.carry_spelled = carry_spelled;
+        self.selected_links = selected_links;
         record_graph_phase(k, "export_and_refine", started, &mut phase_seconds);
         Ok(MetaPass {
             k,
@@ -1285,8 +1477,8 @@ impl MetaMdbg {
             files.write_grouped(&groups)
         })?;
         if !first {
-            for contig in &self.carry_spelled {
-                for window in contig.windows(k) {
+            for contig in &self.selected {
+                for window in contig.tokens.windows(k) {
                     if !inherited_allowed_view(window, k - 1, &self.prior) {
                         continue;
                     }
@@ -1397,10 +1589,10 @@ impl MetaMdbg {
         // conservative key/metadata factor and effective scratch estimate;
         // one oversized contig runs alone, as an oversized source read.
         let carry_costs: Vec<_> = self
-            .carry_spelled
+            .selected
             .iter()
-            .map(|tokens| {
-                (tokens.len() as u64)
+            .map(|contig| {
+                (contig.tokens.len() as u64)
                     .saturating_mul(8)
                     .saturating_mul(k.saturating_add(12) as u64)
             })
@@ -1410,14 +1602,14 @@ impl MetaMdbg {
             plan.estimated_scratch_bytes as u64,
             usize::MAX,
         ) {
-            let contigs = &self.carry_spelled[range];
+            let contigs = &self.selected[range];
             let candidates: Vec<_> = contigs
                 .par_chunks(graph_task_chunk(contigs.len(), plan.workers, 32))
                 .map_init(
                     || (Vec::new(), Vec::new()),
                     |scratch, contigs| {
                         inherited_key_candidates(
-                            contigs.iter().map(PackedTokens::view),
+                            contigs.iter().map(|contig| contig.tokens.view()),
                             k,
                             &self.prior,
                             &indexed,

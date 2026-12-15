@@ -3,6 +3,7 @@ pub mod consensus;
 pub mod correction;
 pub mod dedup;
 pub mod graph;
+mod graph_spill_serde;
 pub mod io;
 pub mod mapper;
 pub mod metamdbg;

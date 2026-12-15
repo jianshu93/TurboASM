@@ -459,6 +459,24 @@ pub(crate) fn compact_initial_graph(
             );
         }
     }
+    phase(k, "compact_unitig_link_expansion", time, phases);
+    // These endpoint-discovery structures are no longer needed once every
+    // partition has contributed its links. Release them before sorting arcs
+    // and allocating the hub lookup indexes for the completed graph.
+    let released = Instant::now();
+    let key_count = keys.order.len();
+    drop(keys);
+    drop(unique);
+    drop(ambiguous);
+    phase(k, "compact_link_scratch_release", released, phases);
+    if let Some(current) = crate::pipeline::current_rss_bytes() {
+        log::info!(
+            "k'={k}: released initial-link scratch for {key_count} keys; {} physical unitigs; current RSS {:.3} GB; process peak RSS {:.3} GB",
+            graph.nodes.len(),
+            current as f64 / 1e9,
+            crate::pipeline::peak_rss_bytes() as f64 / 1e9,
+        );
+    }
     graph.finish_links();
     graph.validate()?;
     phase(k, "compact_unitig_links", time, phases);

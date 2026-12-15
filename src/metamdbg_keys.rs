@@ -14,8 +14,8 @@ const OFFSET: u64 = DEAD - 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum PackedWords {
-    Narrow(Vec<u32>),
-    Wide(Vec<u64>),
+    Narrow(#[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")] Vec<u32>),
+    Wide(#[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")] Vec<u64>),
 }
 
 /// Owned graph spelling. Small windowed/native tokens remain four bytes in
@@ -152,6 +152,12 @@ impl PackedWords {
         match self {
             Self::Narrow(v) => v.len(),
             Self::Wide(v) => v.len(),
+        }
+    }
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Narrow(v) => v.capacity(),
+            Self::Wide(v) => v.capacity(),
         }
     }
     fn bytes(&self) -> usize {
@@ -323,6 +329,7 @@ pub struct KeyTable {
     // Two u64 words retain every fingerprint bit in a 24-byte bucket.
     #[serde(with = "fingerprint_index_wire")]
     index: HashMap<[u64; 2], u32>,
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     entries: Vec<Entry>,
     words: PackedWords,
     live: usize,
@@ -397,6 +404,21 @@ impl KeyTable {
     }
     pub fn spelling_bytes(&self) -> usize {
         self.words.bytes()
+    }
+    pub(crate) fn log_storage(&self, k: usize, phase: &str) {
+        log::info!(
+            "k'={k} key storage after {phase}: {} live; entries {}/{} slots ({:.3} GB allocated); fingerprints {}/{} capacity; spellings {}/{} tokens ({:.3} GB allocated, {}-byte tokens)",
+            self.live,
+            self.entries.len(),
+            self.entries.capacity(),
+            self.entries.capacity() as f64 * std::mem::size_of::<Entry>() as f64 / 1e9,
+            self.index.len(),
+            self.index.capacity(),
+            self.words.len(),
+            self.words.capacity(),
+            self.words.capacity() as f64 * self.words.width() as f64 / 1e9,
+            self.words.width(),
+        );
     }
     pub fn key_view(&self, index: usize) -> KeyRef<'_> {
         self.words.view(self.entries[index].start, self.k)
@@ -482,6 +504,23 @@ impl KeyTable {
         self.entries.push(Entry { start, value, next });
         self.live += 1;
         None
+    }
+
+    /// Apply native selected-unitig refinement before removing untouched
+    /// abundance-one keys. An original singleton stays addressable so a later
+    /// supported selection can update its existing entry/spelling in place.
+    /// A selection with abundance one must still treat that singleton as absent.
+    /// The caller finishes the batch with `retain(|_, value| *value != 1)`.
+    pub(crate) fn refine_abundance_view(&mut self, key: KeyRef<'_>, abundance: u32) {
+        if abundance == 1 {
+            if let Some(value) = self.get_mut_view(key) {
+                if *value != 1 {
+                    *value = 0;
+                }
+            }
+        } else {
+            self.insert_view(key, abundance);
+        }
     }
     pub fn insert_if_absent(&mut self, key: Vec<u64>, value: u32) {
         if !self.contains_key(&key) {
@@ -605,33 +644,52 @@ impl KeyTable {
         });
     }
 
-    /// Release removed entry slots once the current graph pass no longer uses
+    /// Compact removed entry slots once the current graph pass no longer uses
     /// dense key IDs. All live iteration order, chains and abundances survive.
     pub fn compact_entries(&mut self) {
         if self.entries.len() == self.live {
             return;
         }
-        let mut remap = vec![NONE; self.entries.len()];
-        let mut end = 0;
-        for old in 0..self.entries.len() {
-            let entry = self.entries[old];
-            if entry.start & DEAD == 0 {
-                remap[old] = end as u32;
-                self.entries[end] = entry;
-                end += 1;
-            }
+        // A rank directory maps old IDs to their stable compacted positions.
+        // One live bit per slot and one u32 prefix per 64 slots use 3/16 byte
+        // per entry instead of a four-byte remap, while preserving arbitrary
+        // collision-chain order without hashing or replacing the index.
+        let blocks = self.entries.len().div_ceil(64);
+        let mut live_bits = Vec::with_capacity(blocks);
+        let mut prefixes = Vec::with_capacity(blocks);
+        let mut count = 0u32;
+        for chunk in self.entries.chunks(64) {
+            prefixes.push(count);
+            let bits = chunk.iter().enumerate().fold(0u64, |bits, (i, entry)| {
+                bits | (u64::from(entry.start & DEAD == 0) << i)
+            });
+            count = count
+                .checked_add(bits.count_ones())
+                .expect("key table exceeds u32 capacity");
+            live_bits.push(bits);
         }
-        self.entries.truncate(end);
+        debug_assert_eq!(count as usize, self.live);
+        let remap = |id: u32| {
+            let block = id as usize / 64;
+            let bit = id % 64;
+            debug_assert_ne!(live_bits[block] & (1u64 << bit), 0);
+            prefixes[block] + (live_bits[block] & ((1u64 << bit) - 1)).count_ones()
+        };
         for head in self.index.values_mut() {
-            *head = remap[*head as usize];
-            debug_assert_ne!(*head, NONE);
+            *head = remap(*head);
         }
         for entry in &mut self.entries {
-            if entry.next != NONE {
-                entry.next = remap[entry.next as usize];
-                debug_assert_ne!(entry.next, NONE);
+            if entry.start & DEAD == 0 && entry.next != NONE {
+                entry.next = remap(entry.next);
             }
         }
+        self.entries.retain(|entry| entry.start & DEAD == 0);
+        // Do not shrink buffers while export/refinement retains the raw graph,
+        // selected paths and new output records. The caller can release those
+        // owners before explicitly requesting the capacity reduction below.
+    }
+
+    pub(crate) fn shrink_buffers(&mut self) {
         self.entries.shrink_to_fit();
         self.index.shrink_to_fit();
     }
@@ -710,6 +768,190 @@ impl KeyTable {
         self.words = words;
         self.words.shrink_to_fit();
         self.entries.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    fn compact_reference(table: &mut KeyTable) {
+        if table.entries.len() == table.live {
+            return;
+        }
+        let mut remap = vec![NONE; table.entries.len()];
+        let mut end = 0;
+        for old in 0..table.entries.len() {
+            let entry = table.entries[old];
+            if entry.start & DEAD == 0 {
+                remap[old] = end as u32;
+                table.entries[end] = entry;
+                end += 1;
+            }
+        }
+        table.entries.truncate(end);
+        for head in table.index.values_mut() {
+            *head = remap[*head as usize];
+        }
+        for entry in &mut table.entries {
+            if entry.next != NONE {
+                entry.next = remap[entry.next as usize];
+            }
+        }
+        table.entries.shrink_to_fit();
+        table.index.shrink_to_fit();
+    }
+
+    fn assert_same(actual: &KeyTable, expected: &KeyTable) {
+        assert_eq!(actual.k, expected.k);
+        assert_eq!(actual.live, expected.live);
+        assert_eq!(actual.index, expected.index);
+        assert_eq!(
+            actual
+                .entries
+                .iter()
+                .map(|e| (e.start, e.value, e.next))
+                .collect::<Vec<_>>(),
+            expected
+                .entries
+                .iter()
+                .map(|e| (e.start, e.value, e.next))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bincode::serialize(&actual.words).unwrap(),
+            bincode::serialize(&expected.words).unwrap()
+        );
+    }
+
+    #[test]
+    fn compact_rank_directory_matches_original_across_block_boundaries() {
+        for width in [4, 8] {
+            for count in [0, 1, 2, 63, 64, 65, 127, 128, 129, 4099] {
+                for modulus in [1, 2, 3, 17, 129] {
+                    let mut table = KeyTable::new(4, width);
+                    for i in 0..count {
+                        let value = if width == 4 { i } else { i | (1u64 << 40) };
+                        table.insert_slice(&[value, value + 1, value + 2, value + 3], i as u32);
+                    }
+                    table.retain(|_, value| *value % modulus != 0);
+                    let mut expected = table.clone();
+                    compact_reference(&mut expected);
+                    let (entry_capacity, index_capacity) =
+                        (table.entries.capacity(), table.index.capacity());
+                    table.compact_entries();
+                    assert_same(&table, &expected);
+                    assert_eq!(table.entries.capacity(), entry_capacity);
+                    assert_eq!(table.index.capacity(), index_capacity);
+                    for (key, value) in expected.iter() {
+                        assert_eq!(table.get_view(key), Some(value));
+                    }
+                    table.shrink_buffers();
+                    assert_same(&table, &expected);
+                    table.compact_entries();
+                    assert_same(&table, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_preserves_arbitrary_collision_chain_order() {
+        let mut table = KeyTable::new(3, 4);
+        for i in 0..131 {
+            table.insert_slice(&[i, i + 1, i + 2], i as u32);
+        }
+        // Use a synthetic single fingerprint chain with nonmonotonic IDs.
+        // Compaction must preserve its links instead of rebuilding by key hash
+        // or assuming collision-chain IDs descend in insertion order.
+        let order: Vec<_> = (0..131).step_by(2).chain((1..131).step_by(2)).collect();
+        table.index.clear();
+        table.index.insert([19, 23], order[0] as u32);
+        for (i, &id) in order.iter().enumerate() {
+            table.entries[id].next = order.get(i + 1).map_or(NONE, |&next| next as u32);
+        }
+        table.retain(|_, value| *value % 5 != 0);
+        let mut expected = table.clone();
+        compact_reference(&mut expected);
+        table.compact_entries();
+        assert_same(&table, &expected);
+        table.shrink_buffers();
+        assert_same(&table, &expected);
+    }
+
+    fn canonical_records(table: &KeyTable) -> Vec<(Vec<u64>, u32)> {
+        let mut records: Vec<_> = table
+            .iter()
+            .map(|(key, &value)| (key.to_vec(), value))
+            .collect();
+        records.sort_unstable();
+        records
+    }
+
+    #[test]
+    fn deferred_singleton_removal_preserves_overlapping_refinements() {
+        for width in [4, 8] {
+            let base = if width == 4 { 0 } else { 1u64 << 40 };
+            let keys: Vec<_> = (0..193)
+                .map(|i| {
+                    vec![
+                        base + 8 * i,
+                        base + 8 * i + 3,
+                        base + 8 * i + 2,
+                        base + 8 * i + 5,
+                    ]
+                })
+                .collect();
+            let mut original = KeyTable::new(4, width);
+            for (i, key) in keys[..129].iter().enumerate() {
+                original.insert_slice(key, (i % 6) as u32);
+            }
+            let mut reference = original.clone();
+            let mut actual = original;
+            reference.retain(|_, value| *value != 1);
+            let mut random = 91u64;
+            for abundance in [0, 1, 2, 3, u32::MAX].into_iter().cycle().take(1000) {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let key = KeyRef::from_slice(&keys[(random >> 32) as usize % keys.len()]);
+                if abundance == 1 {
+                    if let Some(value) = reference.get_mut_view(key) {
+                        *value = 0;
+                    }
+                } else {
+                    reference.insert_view(key, abundance);
+                }
+                actual.refine_abundance_view(key, abundance);
+            }
+            actual.retain(|_, value| *value != 1);
+            assert_eq!(canonical_records(&actual), canonical_records(&reference));
+            actual.compact_entries();
+            compact_reference(&mut reference);
+            assert_eq!(canonical_records(&actual), canonical_records(&reference));
+            for (key, value) in canonical_records(&reference) {
+                assert_eq!(actual.get(&key), Some(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn supported_singletons_are_refined_without_duplicate_entry_or_spelling() {
+        let mut table = KeyTable::new(3, 4);
+        for i in 0..1000 {
+            table.insert_slice(&[i, i + 1, i + 2], 1);
+        }
+        let (slots, words) = (table.entries.len(), table.words.len());
+        for i in 0..1000 {
+            let key = [i, i + 1, i + 2];
+            table.refine_abundance_view(KeyRef::from_slice(&key), 1);
+            assert_eq!(table.get(&key), Some(&1));
+            table.refine_abundance_view(KeyRef::from_slice(&key), 2);
+            table.refine_abundance_view(KeyRef::from_slice(&key), 1);
+            assert_eq!(table.get(&key), Some(&0));
+        }
+        table.retain(|_, value| *value != 1);
+        assert_eq!(table.entries.len(), slots);
+        assert_eq!(table.words.len(), words);
+        assert_eq!(table.len(), 1000);
     }
 }
 

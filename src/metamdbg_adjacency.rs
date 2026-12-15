@@ -19,6 +19,7 @@ struct Edge {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Successors {
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     edges: Vec<Edge>,
     index: Option<Box<HashMap<u32, u32>>>,
 }
@@ -100,6 +101,7 @@ impl Successors {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CompactAdjacency {
+    #[serde(deserialize_with = "crate::graph_spill_serde::deserialize_exact_vec")]
     successors: Vec<Successors>,
     // Usually empty. Unlike inferring all incoming arcs from RC successors,
     // this also handles the deliberately asymmetric native tip mutation phase.
@@ -117,6 +119,23 @@ impl CompactAdjacency {
 
     pub(crate) fn reserve_handles(&mut self, additional: usize) {
         self.successors.reserve_exact(additional);
+    }
+
+    pub(crate) fn log_storage(&self, k: usize, phase: &str) {
+        let (mut arcs, mut capacity, mut hubs, mut hub_capacity) = (0usize, 0usize, 0usize, 0usize);
+        for successors in &self.successors {
+            arcs += successors.edges.len();
+            capacity += successors.edges.capacity();
+            if let Some(index) = &successors.index {
+                hubs += 1;
+                hub_capacity += index.capacity();
+            }
+        }
+        log::info!(
+            "k'={k} {phase} adjacency: {} / {} handles, {arcs} / {capacity} oriented arcs (length / capacity), {hubs} hub indexes / {hub_capacity} usable slots",
+            self.successors.len(),
+            self.successors.capacity(),
+        );
     }
 
     pub(crate) fn add_handle(&mut self) -> usize {
