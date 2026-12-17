@@ -13,10 +13,14 @@
 //! endpoint events rather than a per-base genome array. A second bounded bin
 //! replay counts distinct reads near candidate clipping clusters, including
 //! secondary alternatives that can rescue an apparent primary-only coverage hole.
+//! Display bins never determine exact gaps. A separate paper-inspired clipping
+//! flag uses distinct-read depth at exact aligned-side endpoints, with its
+//! adaptations recorded in the report.
 
-use crate::mapper::{Aligner, Preset, Strand, align::map::AlignFlags};
+use crate::mapper::{Aligner, Mapping, Preset, Strand, align::map::AlignFlags};
 use crate::{dedup::ContigRecord, store::ReadStore};
 use anyhow::{Context, Result, ensure};
+use needletail::parse_fastx_file;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
@@ -85,6 +89,29 @@ pub struct IndelEvidence {
     pub ambiguous_reads: usize,
     pub uncertain: bool,
 }
+/// Display summaries only: exact unsupported intervals are called before binning.
+#[derive(Clone, Debug, Serialize)]
+pub struct DepthBin {
+    pub start: usize,
+    pub end: usize,
+    pub mean_depth: f64,
+    pub min_depth: usize,
+    pub max_depth: usize,
+    /// Distinct source reads with a retained clip endpoint in this display bin.
+    pub clipped_reads: usize,
+}
+/// Paper-inspired, exact-position clipping evidence, using distinct source reads
+/// rather than counting alignment records. Right clips use reference_end - 1;
+/// left clips use reference_start. Linear terminal 100 bp and artificial circle-copy ends
+/// are excluded. This is separate from bridge-protected conservative alarms.
+#[derive(Clone, Debug, Serialize)]
+pub struct PaperClippingEvent {
+    pub position: usize,
+    pub clipped_reads: usize,
+    pub depth: usize,
+    pub clipping_fraction: f64,
+    pub flag: bool,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct ContigValidation {
     pub id: String,
@@ -92,8 +119,12 @@ pub struct ContigValidation {
     pub circular: bool,
     pub aligned_bases: usize,
     pub mean_depth: f64,
+    pub depth_bins: Vec<DepthBin>,
     pub zero_coverage_gaps: Vec<CoverageGap>,
     pub clipping_alarms: Vec<ClippingAlarm>,
+    /// Only sites passing depth > 10 and clipping fraction >= 1 are retained;
+    /// all clipping support remains summarized in `depth_bins`.
+    pub paper_clipping_events: Vec<PaperClippingEvent>,
     pub large_indels: Vec<IndelEvidence>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -163,6 +194,7 @@ struct Bin {
     contig: usize,
     start: usize,
     end: usize,
+    contig_length: usize,
     circular_length: Option<usize>,
 }
 struct Spools {
@@ -388,9 +420,21 @@ fn query_evidence(
     c: &ValidationConfig,
 ) -> QueryEvidence {
     let result = mapper.map_seq(&format!("qc_read_{query_id:020}"), sequence);
+    mapping_evidence(query_id, sequence, contigs, begin, end, c, result.mappings)
+}
+
+fn mapping_evidence(
+    query_id: usize,
+    sequence: &[u8],
+    contigs: &[&ContigRecord],
+    begin: usize,
+    end: usize,
+    c: &ValidationConfig,
+    mappings: impl IntoIterator<Item = Mapping>,
+) -> QueryEvidence {
     let mut targets: HashMap<usize, Evidence> = HashMap::new();
     let (mut alignments, mut secondary, mut supplementary, mut ambiguous_count) = (0, 0, 0, 0);
-    for m in result.mappings {
+    for m in mappings {
         let target = begin + m.target_id;
         if target >= end
             || target >= contigs.len()
@@ -566,6 +610,16 @@ fn deposit(
         )
     } else if matches!(event.kind, COVERAGE | BRIDGE) {
         vec![(event.start as usize, event.end as usize)]
+    } else if event.kind == CLIP_RIGHT {
+        // Conservative alarms use the breakpoint; the paper-inspired track
+        // uses its adjacent target base. Replay both across bin boundaries.
+        let p = event.start as usize;
+        let aligned = if circular {
+            (p + length - 1) % length
+        } else {
+            p.saturating_sub(1)
+        };
+        vec![(p, (p + 1).min(length)), (aligned, aligned + 1)]
     } else {
         vec![(event.start as usize, (event.start as usize + 1).min(length))]
     };
@@ -607,11 +661,81 @@ struct ClipCluster {
     near: HashSet<u64>,
     spanning: HashSet<u64>,
 }
+
+const MAX_DEPTH_BINS: usize = 2000;
+const MIN_DISPLAY_BIN_BASES: usize = 100;
+
+fn display_width(length: usize) -> usize {
+    length.div_ceil(MAX_DEPTH_BINS).max(MIN_DISPLAY_BIN_BASES)
+}
+
+struct DepthPart {
+    start: usize,
+    end: usize,
+    depth_bases: u64,
+    min_depth: usize,
+    max_depth: usize,
+    clipped_reads: HashSet<u64>,
+}
+impl DepthPart {
+    fn finish(self) -> DepthBin {
+        DepthBin {
+            start: self.start,
+            end: self.end,
+            mean_depth: self.depth_bases as f64 / (self.end - self.start) as f64,
+            min_depth: self.min_depth,
+            max_depth: self.max_depth,
+            clipped_reads: self.clipped_reads.len(),
+        }
+    }
+    fn merge(&mut self, next: Self) {
+        self.end = next.end;
+        self.depth_bases += next.depth_bases;
+        self.min_depth = self.min_depth.min(next.min_depth);
+        self.max_depth = self.max_depth.max(next.max_depth);
+        self.clipped_reads.extend(next.clipped_reads);
+    }
+}
+
+fn clip_aligned_position(event: Event, bin: Bin) -> usize {
+    let p = event.start as usize;
+    if event.kind == CLIP_RIGHT {
+        if let Some(length) = bin.circular_length {
+            (p + length - 1) % length
+        } else {
+            p.saturating_sub(1)
+        }
+    } else {
+        p
+    }
+}
+
+fn add_depth_segment(
+    parts: &mut [DepthPart],
+    first_display_bin: usize,
+    width: usize,
+    mut start: usize,
+    end: usize,
+    depth: usize,
+) {
+    while start < end {
+        let id = start / width;
+        let stop = end.min((id + 1) * width);
+        let part = &mut parts[id - first_display_bin];
+        part.depth_bases += (stop - start) as u64 * depth as u64;
+        part.min_depth = part.min_depth.min(depth);
+        part.max_depth = part.max_depth.max(depth);
+        start = stop;
+    }
+}
+
 struct BinResult {
     gaps: Vec<(usize, usize)>,
     aligned: usize,
     depth_bases: u64,
+    depth_bins: Vec<DepthPart>,
     clips: Vec<ClippingAlarm>,
+    paper_clips: Vec<PaperClippingEvent>,
     indels: Vec<IndelEvidence>,
 }
 fn scan_bin(path: &Path, bin: Bin, c: &ValidationConfig, budget: usize) -> Result<BinResult> {
@@ -645,10 +769,82 @@ fn scan_bin(path: &Path, bin: Bin, c: &ValidationConfig, budget: usize) -> Resul
     }
     let mut events: Vec<_> = deltas.into_iter().collect();
     events.sort_unstable_by_key(|e| e.0);
+    // Exact clip sites and distinct-read display sets add metadata beyond the
+    // raw spool records. Bound that expansion before allocating the sets.
+    ensure!(
+        events
+            .len()
+            .saturating_mul(size_of::<(usize, i64)>())
+            .saturating_add(clips.len().saturating_mul(512))
+            .saturating_add(indels.len().saturating_mul(size_of::<Event>()))
+            <= budget,
+        "read-validation clip metadata exceeds sparse-event budget; increase memory_gb"
+    );
+    let width = display_width(bin.contig_length);
+    let first_display_bin = bin.start / width;
+    let mut depth_bins: Vec<_> = (first_display_bin..bin.end.div_ceil(width))
+        .map(|id| DepthPart {
+            start: bin.start.max(id * width),
+            end: bin.end.min((id + 1) * width),
+            depth_bases: 0,
+            min_depth: usize::MAX,
+            max_depth: 0,
+            clipped_reads: HashSet::new(),
+        })
+        .collect();
+    let mut paper_reads: HashMap<usize, HashSet<u64>> = HashMap::new();
+    for &clip in &clips {
+        let position = clip_aligned_position(clip, bin);
+        if position < bin.start || position >= bin.end {
+            continue;
+        }
+        depth_bins[position / width - first_display_bin]
+            .clipped_reads
+            .insert(clip.read);
+        if bin.circular_length.is_none()
+            && (position < 100 || position >= bin.contig_length.saturating_sub(100))
+        {
+            continue;
+        }
+        paper_reads.entry(position).or_default().insert(clip.read);
+    }
+    let mut paper_clips: Vec<_> = paper_reads
+        .into_iter()
+        .map(|(position, reads)| PaperClippingEvent {
+            position,
+            clipped_reads: reads.len(),
+            depth: 0,
+            clipping_fraction: 0.0,
+            flag: false,
+        })
+        .collect();
+    paper_clips.sort_unstable_by_key(|clip| clip.position);
+    let mut paper_index = 0;
     let (mut depth, mut previous, mut aligned, mut depth_bases) = (0i64, bin.start, 0usize, 0u64);
     let mut gaps = Vec::new();
+    // The sentinel ensures zero-depth tails also reach the display bins.
+    events.push((bin.end, 0));
     for (position, delta) in events {
         if previous < position {
+            add_depth_segment(
+                &mut depth_bins,
+                first_display_bin,
+                width,
+                previous,
+                position,
+                depth as usize,
+            );
+            while paper_index < paper_clips.len() && paper_clips[paper_index].position < position {
+                let clip = &mut paper_clips[paper_index];
+                clip.depth = depth as usize;
+                clip.clipping_fraction = if depth > 0 {
+                    clip.clipped_reads as f64 / depth as f64
+                } else {
+                    0.0
+                };
+                clip.flag = depth > 10 && clip.clipped_reads >= depth as usize;
+                paper_index += 1;
+            }
             if depth == 0 {
                 gaps.push((previous, position));
             } else {
@@ -659,14 +855,6 @@ fn scan_bin(path: &Path, bin: Bin, c: &ValidationConfig, budget: usize) -> Resul
         depth += delta;
         ensure!(depth >= 0, "negative validation coverage depth");
         previous = position;
-    }
-    if previous < bin.end {
-        if depth == 0 {
-            gaps.push((previous, bin.end));
-        } else {
-            aligned += bin.end - previous;
-            depth_bases += (bin.end - previous) as u64 * depth as u64;
-        }
     }
     let clip_position = |event: &Event| -> i64 {
         let p = event.start as i64;
@@ -742,14 +930,23 @@ fn scan_bin(path: &Path, bin: Bin, c: &ValidationConfig, budget: usize) -> Resul
                     if let Some(length) = bin.circular_length {
                         let offset = (cluster.position + length - a) % length;
                         [offset, offset + length].iter().any(|&position| {
-                            position >= c.clip_tolerance
-                                && position + c.clip_tolerance <= e.length as usize
+                            if c.clip_tolerance == 0 {
+                                position > 0 && position < e.length as usize
+                            } else {
+                                position >= c.clip_tolerance
+                                    && position + c.clip_tolerance <= e.length as usize
+                            }
                         })
                     } else {
                         false
                     }
                 } else {
-                    e.kind == BRIDGE && a as i64 <= left && b as i64 >= right
+                    e.kind == BRIDGE
+                        && if c.clip_tolerance == 0 {
+                            a < cluster.position && b > cluster.position
+                        } else {
+                            a as i64 <= left && b as i64 >= right
+                        }
                 };
                 if spanning {
                     cluster.spanning.insert(e.read);
@@ -822,11 +1019,14 @@ fn scan_bin(path: &Path, bin: Bin, c: &ValidationConfig, budget: usize) -> Resul
         }
         i = end;
     }
+    paper_clips.retain(|clip| clip.flag);
     Ok(BinResult {
         gaps,
         aligned,
         depth_bases,
+        depth_bins,
         clips: alarms,
+        paper_clips,
         indels: large,
     })
 }
@@ -878,6 +1078,119 @@ fn finalize_gaps(
     result
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SourceStats {
+    reads: usize,
+    bases: u64,
+}
+
+enum ReadSource<'a> {
+    Store(&'a ReadStore),
+    Fastx(&'a [PathBuf]),
+}
+impl ReadSource<'_> {
+    /// A fresh scan preserves numeric source-read IDs across reference panels.
+    /// No read sketches, quality copies, or genome-sized source cache are made.
+    fn for_each_batch(
+        &self,
+        c: &ValidationConfig,
+        mut callback: impl FnMut(usize, &[Vec<u8>]) -> Result<()>,
+    ) -> Result<SourceStats> {
+        let mut stats = SourceStats::default();
+        let mut batch = Vec::new();
+        let mut bases = 0usize;
+        {
+            let mut accept = |sequence: Vec<u8>| -> Result<()> {
+                let length = sequence.len();
+                ensure!(
+                    length <= i32::MAX as usize,
+                    "validation source read exceeds mapper coordinate range"
+                );
+                if !batch.is_empty()
+                    && (batch.len() >= 1024
+                        || length > c.batch_bases
+                        || bases > c.batch_bases.saturating_sub(length))
+                {
+                    callback(stats.reads - batch.len(), &batch)?;
+                    batch.clear();
+                    bases = 0;
+                }
+                bases += length;
+                batch.push(sequence);
+                stats.reads = stats
+                    .reads
+                    .checked_add(1)
+                    .context("validation read count overflow")?;
+                stats.bases = stats
+                    .bases
+                    .checked_add(length as u64)
+                    .context("validation source base count overflow")?;
+                Ok(())
+            };
+            match self {
+                Self::Store(store) => {
+                    for id in 0..store.len() {
+                        ensure!(
+                            store.metadata(id)?.1 <= c.batch_bases,
+                            "validation source read exceeds batch base budget"
+                        );
+                        accept(store.get(id)?.1)?;
+                    }
+                }
+                Self::Fastx(paths) => {
+                    for path in *paths {
+                        let mut reader = parse_fastx_file(path).with_context(|| {
+                            format!("opening validation reads {}", path.display())
+                        })?;
+                        while let Some(record) = reader.next() {
+                            let record =
+                                record.with_context(|| format!("parsing {}", path.display()))?;
+                            // Needletail's record borrows its input buffer. Copy
+                            // only normalized DNA before advancing the reader.
+                            ensure!(
+                                record.seq().len() <= i32::MAX as usize,
+                                "validation source read exceeds mapper coordinate range"
+                            );
+                            let sequence = record
+                                .seq()
+                                .iter()
+                                .map(|base| match base.to_ascii_uppercase() {
+                                    b'A' => b'A',
+                                    b'C' => b'C',
+                                    b'G' => b'G',
+                                    b'T' | b'U' => b'T',
+                                    _ => b'N',
+                                })
+                                .collect();
+                            accept(sequence)?;
+                        }
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            callback(stats.reads - batch.len(), &batch)?;
+        }
+        Ok(stats)
+    }
+}
+
+/// Standalone FASTA/FASTQ validation without building an assembly ReadStore or
+/// sketches. Inputs are streamed again for each bounded reference partition.
+pub fn validate_fastx(
+    contigs: &[ContigRecord],
+    inputs: &[PathBuf],
+    c: &ValidationConfig,
+    scratch: &Path,
+) -> Result<ValidationReport> {
+    ensure!(
+        !inputs.is_empty(),
+        "validation requires at least one reads file"
+    );
+    let references: Vec<_> = contigs.iter().collect();
+    validate_source(&references, ReadSource::Fastx(inputs), c, scratch)
+}
+
 pub fn validate_assembly(
     contigs: &[ContigRecord],
     store: &ReadStore,
@@ -896,17 +1209,25 @@ pub fn validate_assembly_refs(
     c: &ValidationConfig,
     scratch: &Path,
 ) -> Result<ValidationReport> {
+    validate_source(contigs, ReadSource::Store(store), c, scratch)
+}
+
+fn validate_source(
+    contigs: &[&ContigRecord],
+    source: ReadSource<'_>,
+    c: &ValidationConfig,
+    scratch: &Path,
+) -> Result<ValidationReport> {
     ensure!(
         c.memory_gb > 0 && c.memory_gb <= 1024 && c.batch_bases > 0,
         "validation resource budgets must be positive"
     );
     ensure!(
-        c.min_identity.is_finite() && (0.0..=1.0).contains(&c.min_identity) && c.min_alignment > 0,
+        c.min_identity.is_finite() && (0.0..=1.0).contains(&c.min_identity),
         "invalid validation alignment criteria"
     );
     ensure!(
-        c.clip_tolerance > 0
-            && c.clip_tolerance <= 100
+        c.clip_tolerance <= 100
             && c.min_clip_reads > 0
             && c.clip_overhang > 0
             && c.min_zero_gap > 0
@@ -922,10 +1243,28 @@ pub fn validate_assembly_refs(
     let bin_bases = (memory / 128 / 64).clamp(16 * 1024, 250_000);
     let bin_budget = (memory / 16).max(16 * 1024 * 1024);
     fs::create_dir_all(scratch)?;
-    let mut report=ValidationReport{input_reads:store.len(),input_bases:0,assembly_bases:contigs.iter().map(|r|r.sequence.len()).sum(),reference_partitions:0,retained_alignments:0,secondary_alignments:0,supplementary_alignments:0,ambiguous_alignments:0,aligned_read_target_pairs:0,alarms_are_confirmed_errors:false,assesses_strain_phasing:false,coverage_policy:"Exact CIGAR-aligned bases from all retained qualifying mappings, unioned per source-read/target; alarms require independent read evidence and are not confirmed assembly errors".into(),config:c.clone(),contigs:contigs.iter().map(|r|ContigValidation{id:r.id.clone(),length:r.sequence.len(),circular:r.circular,aligned_bases:0,mean_depth:0.0,zero_coverage_gaps:Vec::new(),clipping_alarms:Vec::new(),large_indels:Vec::new()}).collect()};
-    for id in 0..store.len() {
-        report.input_bases += store.metadata(id)?.1 as u64;
-    }
+    let mut report = ValidationReport {
+        input_reads: 0,
+        input_bases: 0,
+        assembly_bases: contigs.iter().map(|r| r.sequence.len()).sum(),
+        reference_partitions: 0,
+        retained_alignments: 0,
+        secondary_alignments: 0,
+        supplementary_alignments: 0,
+        ambiguous_alignments: 0,
+        aligned_read_target_pairs: 0,
+        alarms_are_confirmed_errors: false,
+        assesses_strain_phasing: false,
+        coverage_policy: "Exact CIGAR M/=/X-aligned bases from all retained qualifying mappings, unioned per source-read/target. Conservative clipping alarms require independent read evidence and bridge rescue. Paper-inspired clipping uses exact aligned-side clip positions and distinct-read depth, excludes linear terminal 100 bp and artificial circular-copy ends, and retains only sites with depth > 10 and clipping fraction >= 1; all clipped-read counts remain summarized in display bins. This is not an exact reproduction of alignment-record pileups. Alarms are not confirmed assembly errors".into(),
+        config: c.clone(),
+        contigs: contigs.iter().map(|r| ContigValidation {
+            id: r.id.clone(), length: r.sequence.len(), circular: r.circular,
+            aligned_bases: 0, mean_depth: 0.0, depth_bins: Vec::new(),
+            zero_coverage_gaps: Vec::new(), clipping_alarms: Vec::new(),
+            paper_clipping_events: Vec::new(), large_indels: Vec::new(),
+        }).collect(),
+    };
+    let mut source_stats: Option<SourceStats> = None;
     let mut begin = 0;
     while begin < contigs.len() {
         let plan = choose_reference_end(
@@ -961,6 +1300,7 @@ pub fn validate_assembly_refs(
                     contig: id,
                     start,
                     end: (start + bin_bases).min(contig.sequence.len()),
+                    contig_length: contig.sequence.len(),
                     circular_length: contig.circular.then_some(contig.sequence.len()),
                 });
             }
@@ -988,27 +1328,7 @@ pub fn validate_assembly_refs(
             options.flags.remove(AlignFlags::NO_DUAL);
             options.filtering.best_n = 64;
             options.filtering.pri_ratio = 0.0;
-            let mut query = 0;
-            while query < store.len() {
-                let first = query;
-                let mut batch = Vec::new();
-                let mut bases = 0;
-                while query < store.len() {
-                    let length = store.metadata(query)?.1;
-                    ensure!(
-                        length <= c.batch_bases,
-                        "validation source read exceeds batch base budget"
-                    );
-                    if !batch.is_empty() && bases > c.batch_bases - length {
-                        break;
-                    }
-                    batch.push(store.get(query)?.1);
-                    bases += length;
-                    query += 1;
-                    if batch.len() >= 1024 || bases >= c.batch_bases {
-                        break;
-                    }
-                }
+            let stats = source.for_each_batch(c, |first, batch| {
                 let evidence: Vec<_> = batch
                     .par_iter()
                     .enumerate()
@@ -1067,26 +1387,56 @@ pub fn validate_assembly_refs(
                         }
                     }
                 }
-                if query == store.len() || query / 10000 != first / 10000 {
+                if (first + batch.len()) / 10000 != first / 10000 {
                     log::info!(
-                        "Read-validation partition {}: mapped {query}/{} source reads",
+                        "Read-validation partition {}: mapped {} source reads",
                         report.reference_partitions,
-                        store.len()
+                        first + batch.len()
                     );
                 }
+                Ok(())
+            })?;
+            if let Some(previous) = source_stats {
+                ensure!(
+                    stats == previous,
+                    "validation read inputs changed between reference partitions"
+                );
+            } else {
+                source_stats = Some(stats);
+                report.input_reads = stats.reads;
+                report.input_bases = stats.bases;
             }
         }
         let files = spools.finish()?;
         let mut all_gaps: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         let mut depth_bases: HashMap<usize, u64> = HashMap::new();
+        let mut pending_depth: Option<(usize, DepthPart)> = None;
         for (index, bin) in bins.iter().copied().enumerate() {
             let result = scan_bin(&files[index], bin, c, bin_budget)?;
+            for part in result.depth_bins {
+                if let Some((id, previous)) = &mut pending_depth
+                    && *id == bin.contig
+                    && previous.start / display_width(bin.contig_length)
+                        == part.start / display_width(bin.contig_length)
+                {
+                    previous.merge(part);
+                } else {
+                    if let Some((id, previous)) = pending_depth.take() {
+                        report.contigs[id].depth_bins.push(previous.finish());
+                    }
+                    pending_depth = Some((bin.contig, part));
+                }
+            }
             let contig = &mut report.contigs[bin.contig];
+            contig.paper_clipping_events.extend(result.paper_clips);
             contig.aligned_bases += result.aligned;
             contig.clipping_alarms.extend(result.clips);
             contig.large_indels.extend(result.indels);
             all_gaps.entry(bin.contig).or_default().extend(result.gaps);
             *depth_bases.entry(bin.contig).or_default() += result.depth_bases;
+        }
+        if let Some((id, previous)) = pending_depth {
+            report.contigs[id].depth_bins.push(previous.finish());
         }
         for (id, contig) in report.contigs.iter_mut().enumerate().take(end).skip(begin) {
             contig.zero_coverage_gaps = finalize_gaps(
@@ -1107,5 +1457,441 @@ pub fn validate_assembly_refs(
         }
         begin = end;
     }
+    if source_stats.is_none() {
+        let stats = source.for_each_batch(c, |_, _| Ok(()))?;
+        report.input_reads = stats.reads;
+        report.input_bases = stats.bases;
+    }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn config() -> ValidationConfig {
+        ValidationConfig {
+            min_identity: 0.0,
+            min_alignment: 0,
+            clip_overhang: 1,
+            clip_tolerance: 0,
+            min_clip_reads: 11,
+            ..ValidationConfig::default()
+        }
+    }
+
+    fn contig(length: usize, circular: bool) -> ContigRecord {
+        ContigRecord {
+            id: "test".into(),
+            sequence: vec![b'A'; length],
+            coverage: 0.0,
+            circular,
+        }
+    }
+
+    fn mapping(
+        cigar: &str,
+        target_start: usize,
+        target_len: usize,
+        query_start: usize,
+        query_end: usize,
+        strand: Strand,
+    ) -> Mapping {
+        let operations = cigar_ops(cigar).unwrap();
+        let target_end = target_start
+            + operations
+                .iter()
+                .filter(|(_, op)| matches!(*op, b'M' | b'=' | b'X' | b'D'))
+                .map(|(n, _)| n)
+                .sum::<usize>();
+        let matches = operations
+            .iter()
+            .filter(|(_, op)| matches!(*op, b'M' | b'='))
+            .map(|(n, _)| n)
+            .sum();
+        Mapping {
+            target_name: Arc::from("test"),
+            target_id: 0,
+            target_len,
+            target_start,
+            target_end,
+            query_start,
+            query_end,
+            strand,
+            mapq: 60,
+            is_primary: true,
+            is_supplementary: false,
+            is_zdrop_rescued: false,
+            is_spliced: false,
+            trans_strand: None,
+            matches,
+            block_len: operations.iter().map(|(n, _)| n).sum(),
+            edit_distance: 0,
+            cigar: Some(cigar.into()),
+            cigar_ops: None,
+            full_cigar: None,
+            cs: None,
+            md: None,
+            score: 100,
+            divergence: 0.0,
+            sa_tag: None,
+        }
+    }
+
+    fn event(read: u64, start: usize, end: usize, kind: u8) -> Event {
+        Event {
+            read,
+            start: start as u32,
+            end: end as u32,
+            length: 1,
+            kind,
+            ambiguous: false,
+        }
+    }
+
+    fn scan(events: &[Event], length: usize, circular: bool, c: &ValidationConfig) -> BinResult {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.bin");
+        let mut file = File::create(&path).unwrap();
+        for event in events {
+            file.write_all(&event.bytes()).unwrap();
+        }
+        drop(file);
+        scan_bin(
+            &path,
+            Bin {
+                contig: 0,
+                start: 0,
+                end: length,
+                contig_length: length,
+                circular_length: circular.then_some(length),
+            },
+            c,
+            64 * 1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unsupported_gap_threshold_is_strict_and_circular_gaps_join() {
+        let gaps = finalize_gaps(vec![(100, 1100), (1500, 2501)], 3000, false, 1000);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!((gaps[0].start, gaps[0].length), (1500, 1001));
+        let gaps = finalize_gaps(vec![(0, 501), (2500, 3000)], 3000, true, 1000);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(
+            (gaps[0].start, gaps[0].end, gaps[0].length),
+            (2500, 501, 1001)
+        );
+        assert!(gaps[0].wraps_origin);
+        assert!(!gaps[0].terminal);
+        assert!(finalize_gaps(vec![(0, 1001)], 3000, false, 1000)[0].terminal);
+    }
+
+    #[test]
+    fn cigar_deletion_does_not_fill_unsupported_target_bases() {
+        let target = contig(1021, false);
+        let evidence = mapping_evidence(
+            0,
+            &[b'A'; 20],
+            &[&target],
+            0,
+            1,
+            &config(),
+            vec![mapping("10M1001D10M", 0, 1021, 0, 20, Strand::Forward)],
+        );
+        assert_eq!(evidence.alignments, 1);
+        let intervals = merge_coverage(&evidence.targets[0].intervals);
+        assert_eq!(intervals, vec![(0, 10, false), (1011, 1021, false)]);
+        let events: Vec<_> = intervals
+            .into_iter()
+            .map(|(a, b, _)| event(0, a, b, COVERAGE))
+            .collect();
+        let result = scan(&events, 1021, false, &config());
+        assert_eq!(result.aligned, 20);
+        assert_eq!(result.gaps, vec![(10, 1011)]);
+        assert_eq!(
+            finalize_gaps(result.gaps, 1021, false, 1000)[0].length,
+            1001
+        );
+    }
+
+    #[test]
+    fn secondary_supplementary_and_circle_copies_do_not_double_count_one_read() {
+        let target = contig(1000, true);
+        let first = mapping("600M", 800, 2000, 0, 600, Strand::Forward);
+        let mut secondary = first.clone();
+        secondary.is_primary = false;
+        secondary.mapq = 0;
+        let mut supplementary = mapping("600M", 100, 2000, 0, 600, Strand::Forward);
+        supplementary.is_supplementary = true;
+        let evidence = mapping_evidence(
+            0,
+            &[b'A'; 600],
+            &[&target],
+            0,
+            1,
+            &config(),
+            vec![first, secondary, supplementary],
+        );
+        assert_eq!((evidence.secondary, evidence.supplementary), (1, 1));
+        let intervals = merge_coverage(&evidence.targets[0].intervals);
+        let events: Vec<_> = intervals
+            .into_iter()
+            .map(|(a, b, _)| event(0, a, b, COVERAGE))
+            .collect();
+        let result = scan(&events, 1000, true, &config());
+        assert_eq!(result.aligned, 900);
+        assert_eq!(result.depth_bases, 900);
+        assert!(result.depth_bins.iter().all(|part| part.max_depth <= 1));
+    }
+
+    #[test]
+    fn reverse_strand_overhangs_follow_reference_orientation() {
+        let target = contig(2000, false);
+        let evidence = mapping_evidence(
+            7,
+            &[b'A'; 1000],
+            &[&target],
+            0,
+            1,
+            &config(),
+            vec![mapping("700M", 500, 2000, 100, 800, Strand::Reverse)],
+        );
+        let clips: Vec<_> = evidence.targets[0]
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, CLIP_LEFT | CLIP_RIGHT))
+            .map(|e| (e.start, e.length, e.kind))
+            .collect();
+        assert_eq!(clips, vec![(500, 200, CLIP_LEFT), (1200, 100, CLIP_RIGHT)]);
+    }
+
+    #[test]
+    fn circle_copy_ends_do_not_create_clips_but_internal_seam_can() {
+        let target = contig(1000, true);
+        for (start, forbidden) in [(0, CLIP_LEFT), (1500, CLIP_RIGHT)] {
+            let evidence = mapping_evidence(
+                0,
+                &[b'A'; 700],
+                &[&target],
+                0,
+                1,
+                &config(),
+                vec![mapping("500M", start, 2000, 100, 600, Strand::Forward)],
+            );
+            assert!(
+                !evidence.targets[0]
+                    .events
+                    .iter()
+                    .any(|e| e.kind == forbidden)
+            );
+        }
+        let evidence = mapping_evidence(
+            0,
+            &[b'A'; 700],
+            &[&target],
+            0,
+            1,
+            &config(),
+            vec![mapping("500M", 1000, 2000, 100, 600, Strand::Forward)],
+        );
+        assert!(
+            evidence.targets[0]
+                .events
+                .iter()
+                .any(|e| e.kind == CLIP_LEFT && e.start == 0)
+        );
+    }
+
+    #[test]
+    fn depth_bins_retain_zero_minimum_and_distinct_clip_counts() {
+        let events = vec![
+            event(0, 10, 190, COVERAGE),
+            event(1, 50, 150, COVERAGE),
+            event(0, 100, 100, CLIP_RIGHT),
+            event(0, 100, 100, CLIP_RIGHT),
+        ];
+        let result = scan(&events, 200, false, &config());
+        let bins: Vec<_> = result
+            .depth_bins
+            .into_iter()
+            .map(DepthPart::finish)
+            .collect();
+        assert_eq!(bins.len(), 2);
+        assert_eq!((bins[0].start, bins[0].end), (0, 100));
+        assert_eq!((bins[0].min_depth, bins[0].max_depth), (0, 2));
+        assert!((bins[0].mean_depth - 1.4).abs() < 1e-12);
+        assert_eq!(bins[0].clipped_reads, 1);
+        assert_eq!(bins[1].clipped_reads, 0);
+        assert!(result.paper_clips.is_empty());
+        for length in [1usize, 1000, 5_000_000, 500_000_000] {
+            assert!(length.div_ceil(display_width(length)) <= MAX_DEPTH_BINS);
+        }
+    }
+
+    #[test]
+    fn paper_clip_fraction_uses_exact_aligned_base_and_independent_reads() {
+        let mut events = Vec::new();
+        for read in 0..11 {
+            events.push(event(read, 100, 501, COVERAGE));
+            events.push(event(read, 100, 501, BRIDGE));
+            events.push(event(read, 501, 501, CLIP_RIGHT));
+            events.push(event(read, 501, 501, CLIP_RIGHT));
+        }
+        let result = scan(&events, 1000, false, &config());
+        assert_eq!(result.paper_clips.len(), 1);
+        let clip = &result.paper_clips[0];
+        assert_eq!(
+            (clip.position, clip.clipped_reads, clip.depth),
+            (500, 11, 11)
+        );
+        assert_eq!(clip.clipping_fraction, 1.0);
+        assert!(clip.flag);
+        // An alignment ending here cannot bridge through its own clip.
+        assert_eq!(result.clips.len(), 1);
+        events.push(event(11, 100, 900, COVERAGE));
+        events.push(event(11, 100, 900, BRIDGE));
+        let rescued = scan(&events, 1000, false, &config());
+        assert!(rescued.paper_clips.is_empty());
+        assert!(rescued.clips.is_empty());
+    }
+
+    #[test]
+    fn right_clip_replays_aligned_base_across_spool_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bins: Vec<_> = (0..1000)
+            .step_by(150)
+            .map(|start| Bin {
+                contig: 0,
+                start,
+                end: (start + 150).min(1000),
+                contig_length: 1000,
+                circular_length: None,
+            })
+            .collect();
+        let mut spools = Spools::new(dir.path(), bins.len());
+        deposit(
+            &mut spools,
+            &bins,
+            0,
+            150,
+            1000,
+            event(0, 0, 150, COVERAGE),
+            0,
+        )
+        .unwrap();
+        deposit(
+            &mut spools,
+            &bins,
+            0,
+            150,
+            1000,
+            event(0, 150, 150, CLIP_RIGHT),
+            0,
+        )
+        .unwrap();
+        let paths = spools.finish().unwrap();
+        let left = scan_bin(&paths[0], bins[0], &config(), 1024 * 1024).unwrap();
+        let right = scan_bin(&paths[1], bins[1], &config(), 1024 * 1024).unwrap();
+        assert_eq!(left.depth_bins[1].clipped_reads.len(), 1);
+        assert!(right.paper_clips.is_empty());
+        let mut tail = left.depth_bins.into_iter().last().unwrap();
+        let head = right.depth_bins.into_iter().next().unwrap();
+        tail.merge(head);
+        let merged = tail.finish();
+        assert_eq!(
+            (merged.start, merged.end, merged.clipped_reads),
+            (100, 200, 1)
+        );
+        assert_eq!((merged.min_depth, merged.max_depth), (0, 1));
+        assert_eq!(merged.mean_depth, 0.5);
+    }
+
+    #[test]
+    fn circular_origin_clip_is_rescued_by_crossing_read() {
+        let mut events = Vec::new();
+        for read in 0..11 {
+            events.push(event(read, 0, 200, COVERAGE));
+            events.push(event(read, 0, 0, CLIP_LEFT));
+        }
+        let result = scan(&events, 1000, true, &config());
+        assert_eq!(result.paper_clips[0].position, 0);
+        events.push(event(11, 900, 1000, COVERAGE));
+        events.push(event(11, 0, 100, COVERAGE));
+        let mut bridge = event(11, 900, 100, CIRCULAR_BRIDGE);
+        bridge.length = 200;
+        events.push(bridge);
+        let rescued = scan(&events, 1000, true, &config());
+        assert!(rescued.paper_clips.is_empty());
+        assert!(rescued.clips.is_empty());
+    }
+
+    #[test]
+    fn streaming_fastx_normalizes_bounded_batches_and_preserves_read_ids() {
+        use flate2::{Compression, write::GzEncoder};
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reads.fa");
+        let fastq = dir.path().join("reads.fq.gz");
+        fs::write(&fasta, b">a\nacgu\n>b\nNN\n").unwrap();
+        let mut gz = GzEncoder::new(File::create(&fastq).unwrap(), Compression::fast());
+        gz.write_all(b"@c\nTtAa\n+\nIIII\n").unwrap();
+        gz.finish().unwrap();
+        let paths = vec![fasta, fastq];
+        let c = ValidationConfig {
+            batch_bases: 5,
+            ..config()
+        };
+        let mut seen = Vec::new();
+        let stats = ReadSource::Fastx(&paths)
+            .for_each_batch(&c, |first, batch| {
+                assert!(batch.iter().map(Vec::len).sum::<usize>() <= 5);
+                seen.extend(
+                    batch
+                        .iter()
+                        .enumerate()
+                        .map(|(i, seq)| (first + i, seq.clone())),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            stats,
+            SourceStats {
+                reads: 3,
+                bases: 10
+            }
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (0, b"ACGT".to_vec()),
+                (1, b"NN".to_vec()),
+                (2, b"TTAA".to_vec())
+            ]
+        );
+        let report = validate_fastx(&[], &paths, &c, dir.path()).unwrap();
+        assert_eq!((report.input_reads, report.input_bases), (3, 10));
+    }
+
+    #[test]
+    fn one_long_fastx_read_runs_alone_instead_of_being_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reads.fa");
+        fs::write(&path, b">a\nACGT\n>long\nACGTACGTACGT\n>b\nACG\n").unwrap();
+        let c = ValidationConfig {
+            batch_bases: 5,
+            ..config()
+        };
+        let mut batches = Vec::new();
+        let stats = ReadSource::Fastx(&[path])
+            .for_each_batch(&c, |first, batch| {
+                batches.push((first, batch.iter().map(Vec::len).collect::<Vec<_>>()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stats.reads, 3);
+        assert_eq!(batches, vec![(0, vec![4]), (1, vec![12]), (2, vec![3])]);
+    }
 }

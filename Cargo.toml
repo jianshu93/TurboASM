@@ -1,6 +1,6 @@
 [package]
 name = "turboasm"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -47,6 +47,9 @@ thiserror = "2"
 wide = "=1.7.1"
 indicatif = "0.17"
 murmur3 = "0.5.2"
+hmmer-pure-rs = { git = "https://github.com/henriksson-lab/hmmer-pure-rs", rev = "c58fa4484adbce44a2580b1626d3a104f709b327", default-features = false }
+divsufsort = "=2.0.0"
+frag_gene_scan_rs = { git = "https://gitlab.com/Jianshu_Zhao/fraggenescanrs", rev = "7bb6708a22786d9840d5f249993ae60cd15b7dd8" }
 
 [features]
 default = ["mimalloc"]

@@ -6,6 +6,11 @@ multi-k minimizer de Bruijn graph algorithm of
 PacBio HiFi is the default input. Nanopore reads use minimizer-space correction
 before assembly [nanoMDBG](https://doi.org/10.1038/s41467-026-69760-y).
 
+The CLI requires a subcommand: `turboasm asm` assembles reads, and
+`turboasm diag` inspects an existing assembly. Assembly options follow `asm`.
+Run `turboasm --help`, `turboasm asm --help` or `turboasm diag --help` for usage.
+`diagnose` remains an alias for `diag`.
+
 The algorithm represents each read as an ordered sequence of minimizers and
 assembles this smaller representation before reconstructing nucleotide contigs:
 
@@ -94,13 +99,13 @@ cargo test --release --locked
 ```
 
 ```sh
-./target/release/turboasm --input reads.fastq.gz --out-dir assembly
+./target/release/turboasm asm --input reads.fastq.gz --out-dir assembly
 ```
 
 For Nanopore input:
 
 ```sh
-./target/release/turboasm --input reads.fastq.gz --nanopore --polish --out-dir assembly
+./target/release/turboasm asm --input reads.fastq.gz --nanopore --polish --out-dir assembly
 ```
 
 Explicit `--correction-*` settings require `--nanopore`. ANI thresholds must
@@ -119,7 +124,7 @@ uses a local 1 MiB DP cache ceiling, and releases idle scratch before returning
 its allowance. Active alignment matrices can exceed these estimates, which do
 not impose a hard process RAM limit. `--temp-dir` selects the parent directory for temporary
 data. Independent work shares a Rayon pool; k′ transitions and dependent graph
-edits remain ordered. Run `--help` for all options.
+edits remain ordered. Run `turboasm asm --help` for all assembly options.
 
 The CLI uses mimalloc by default for Rust allocations, reducing fragmentation
 and retained RSS across repeated graph and mapping-index work. Library callers
@@ -157,13 +162,74 @@ statistics. Graph storage capacities, per-phase memory diagnostics and mapping
 admission budgets are available at `DEBUG` through the existing logger:
 
 ```sh
-RUST_LOG=turboasm=debug ./target/release/turboasm --input reads.fastq.gz --out-dir assembly
+RUST_LOG=turboasm=debug ./target/release/turboasm asm --input reads.fastq.gz --out-dir assembly
 ```
 
 The primary assembly is `contigs.fasta`. Alternate and duplicate sequences are
 written separately, while `all_contigs.fasta` retains all classified sequences.
 `contig_classification.tsv`, `assembly_graph.gfa` and `run.json` provide the
 classifications, graph paths and run statistics.
+
+## Separate assembly diagnostics
+
+`diag` examines existing contigs and original reads. It does not run or
+modify the assembly pipeline. Its offline HTML report shows one selected
+contig at a time, with coverage, clipping, unsupported intervals, repeat spans
+and ribosomal-protein annotations. Controls allow contig selection and zooming;
+the JSON and TSV outputs retain the underlying statistics.
+
+```sh
+turboasm diag --input reads.fastq.gz --contigs assembly/contigs.fasta \
+  --out-dir diagnostics --threads 32 --memory-gb 8
+```
+
+Open `diagnostics/report.html` in a browser. Keep its `contigs` and `assets`
+subdirectories beside it when copying the report. No server, Python, external mapper or internet
+connection is needed. Use `--nanopore` for nanopore read-mapping parameters.
+
+Automatic ribosomal-protein detection calls
+[the FragGeneScanRs library](https://gitlab.com/Jianshu_Zhao/fraggenescanrs)
+directly in memory, using its embedded `complete` training model. It launches no
+gene-caller process and requires no installed FragGeneScanRs executable or
+training files. The dependency is pinned in Cargo and recorded in each report.
+Protein searches use
+[hmmer-pure-rs](https://github.com/henriksson-lab/hmmer-pure-rs) as a Rust library.
+Versioned bacterial/archaeal RP profiles and their gathering cutoffs are bundled
+for offline use; their sources, accessions and checksums are recorded under
+`resources/rp`. `--rp-models FILE` accepts an alternative HMM collection with
+gathering cutoffs. Gene calling runs only on eligible known circular contigs.
+
+Circular topology is read from an adjacent TurboASM
+`contig_classification.tsv` or `assembly_graph.gfa`, or from FASTA header fields
+`circular=true` / `circular=false`. For other assemblies, supply
+`--circular-metadata FILE`: a TSV with `contig` and `circular` columns, or a GFA
+with `TP:Z:circular` / `TP:Z:linear` tags. Missing topology is shown as unknown;
+it cannot establish a repeat-rich-circle or RP-circle flag.
+
+The report follows the screening ideas in
+[Troubleshooting common errors in assemblies of long-read metagenomes](https://www.nature.com/articles/s41587-025-02971-8):
+
+- Unsupported intervals have exact zero aligned-base depth for **more than
+  1,000 bp**. Display binning does not determine these intervals.
+- Clipping evidence records read-end positions and distinguishes exact-site
+  clipping from the conservative alarms requiring no spanning-read rescue.
+- Repeat-rich circles are **shorter than 50 kb**, with **more than 70%** repeat
+  coverage from off-diagonal self-alignments of **more than 200 bp** and
+  **at least 80%** identity.
+- RP circles are **shorter than 500 kb** and contain **at least three distinct
+  RP families**. Multiple copies of one family count once.
+
+These are investigation flags, not confirmed errors. This implementation is
+paper-inspired, not a bit-identical reproduction of the published workflow:
+coverage unions each source read's CIGAR-aligned bases across retained mappings,
+reference panels bound mapping work, and circular references are doubled and
+projected modulo molecule length. Rust seeded self-alignment differs in repeat
+sensitivity from BLAST, and FragGeneScanRs can predict different genes from
+Prodigal. Exact direct/inverted repeats use a suffix array; a work cap bounds
+the imperfect self-alignment fallback, and incomplete searches are labelled
+explicitly. The report records these choices. `--memory-gb` plans mapping/scratch
+allocations; contig sequences and report metadata also occupy RAM, so it is not
+a hard process limit. Diagnostics run only when explicitly requested.
 
 ## Accuracy
 A few common errors assemblers may have are computed and compared with other assemblers using the HADs dataset.
@@ -186,5 +252,7 @@ consensus approach of [nanoMDBG](https://doi.org/10.1038/s41467-026-69760-y).
 No separate mapper, POA or ANI executable is
 required.
 
-TurboASM is distributed under the MIT license. Required copyright notices for
-incorporated MIT code are retained in [LICENSE](LICENSE).
+TurboASM's own code uses the MIT license. Required copyright notices for
+incorporated MIT code are retained in [LICENSE](LICENSE). The linked
+`frag_gene_scan_rs` dependency is GPL-3.0-or-later; its upstream license is
+[available here](https://gitlab.com/Jianshu_Zhao/fraggenescanrs/-/blob/main/LICENSE).

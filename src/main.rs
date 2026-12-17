@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use std::path::PathBuf;
 use turboasm::{
+    diagnostics::{self, DiagnosticsConfig},
     minimizer::DensitySelector,
     pipeline::{self, AssemblyConfig},
 };
@@ -24,6 +25,17 @@ fn parse_ani(text: &str) -> std::result::Result<f64, String> {
 fn command() -> Command {
     Command::new("turboasm")
         .version(env!("CARGO_PKG_VERSION"))
+        .propagate_version(true)
+        .about("Highly accurate and error-prone metagenomic long-read assembly with universal minimizer de Bruijn graphs")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .disable_help_subcommand(true)
+        .subcommand(assembly_command())
+        .subcommand(diagnostics_command())
+}
+
+fn assembly_command() -> Command {
+    Command::new("asm")
         .about("HiFi and nanopore metagenome assembly with universal minimizer de Bruijn graphs")
         .long_about(
             "Rust metagenome assembler with the pinned metaMDBG compacted-unitig and \
@@ -292,6 +304,37 @@ fn command() -> Command {
         )
 }
 
+fn diagnostics_command() -> Command {
+    Command::new("diag")
+        .alias("diagnose")
+        .about("Inspect assembled contigs with read coverage, clipping, repeat and ribosomal-protein flags")
+        .long_about("Generate an offline interactive HTML report from reads and assembled contigs. Flags are screening evidence, not confirmed assembly errors. Automatic ribosomal-protein detection uses the linked frag_gene_scan_rs and hmmer-pure-rs libraries with embedded models; no external gene-caller or HMMER executable is required.")
+        .arg(Arg::new("input").short('i').long("input").required(true).num_args(1..).action(ArgAction::Append).value_parser(value_parser!(PathBuf)).help("Original FASTA/FASTQ reads, plain or gzip"))
+        .arg(Arg::new("contigs").long("contigs").required(true).value_parser(value_parser!(PathBuf)).help("Assembled contig FASTA"))
+        .arg(Arg::new("out-dir").short('o').long("out-dir").required(true).value_parser(value_parser!(PathBuf)).help("Empty output directory for HTML, JSON and TSV"))
+        .arg(Arg::new("circular-metadata").long("circular-metadata").value_parser(value_parser!(PathBuf)).help("Topology TSV with contig/circular columns, or GFA with TP:Z tags; adjacent TurboASM metadata is detected automatically"))
+        .arg(Arg::new("nanopore").long("nanopore").action(ArgAction::SetTrue).help("Use nanopore read-mapping parameters; default is HiFi"))
+        .arg(Arg::new("threads").short('t').long("threads").value_parser(value_parser!(usize)).help("Worker threads; defaults to available CPUs"))
+        .arg(Arg::new("memory-gb").long("memory-gb").default_value("8").value_parser(value_parser!(usize)).help("Reference and scratch planning budget in GiB; not a hard RAM limit"))
+        .arg(Arg::new("rp-models").long("rp-models").value_parser(value_parser!(PathBuf)).help("Optional replacement RP HMM file (plain or gzip); defaults to bundled, versioned profiles"))
+}
+
+fn diagnostics_config(m: &ArgMatches) -> DiagnosticsConfig {
+    DiagnosticsConfig {
+        inputs: m.get_many::<PathBuf>("input").unwrap().cloned().collect(),
+        contigs: m.get_one::<PathBuf>("contigs").unwrap().clone(),
+        out_dir: m.get_one::<PathBuf>("out-dir").unwrap().clone(),
+        circular_metadata: m.get_one::<PathBuf>("circular-metadata").cloned(),
+        nanopore: m.get_flag("nanopore"),
+        threads: m
+            .get_one::<usize>("threads")
+            .copied()
+            .unwrap_or_else(pipeline::available_threads),
+        memory_gb: *m.get_one::<usize>("memory-gb").unwrap(),
+        rp_models: m.get_one::<PathBuf>("rp-models").cloned(),
+    }
+}
+
 fn config_from_matches(m: &ArgMatches) -> AssemblyConfig {
     AssemblyConfig {
         inputs: m.get_many::<PathBuf>("input").unwrap().cloned().collect(),
@@ -336,7 +379,6 @@ fn main() -> Result<()> {
         .format_timestamp_millis()
         .init();
     let m = command().get_matches();
-    let config = config_from_matches(&m);
     log::info!(
         "COMMAND (argv): {:?}",
         std::env::args_os().collect::<Vec<_>>()
@@ -347,7 +389,13 @@ fn main() -> Result<()> {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    pipeline::assemble(&config)?;
+    match m.subcommand() {
+        Some(("asm", matches)) => {
+            pipeline::assemble(&config_from_matches(matches))?;
+        }
+        Some(("diag", matches)) => diagnostics::run(&diagnostics_config(matches))?,
+        _ => unreachable!("Clap requires a supported subcommand"),
+    }
     Ok(())
 }
 
@@ -357,9 +405,10 @@ mod tests {
     use clap::error::ErrorKind;
 
     fn parse(extra: &[&str]) -> std::result::Result<ArgMatches, clap::Error> {
-        command().try_get_matches_from(
+        let mut matches = command().try_get_matches_from(
             [
                 "turboasm",
+                "asm",
                 "--input",
                 "reads.fastq.gz",
                 "--out-dir",
@@ -367,7 +416,8 @@ mod tests {
             ]
             .into_iter()
             .chain(extra.iter().copied()),
-        )
+        )?;
+        Ok(matches.remove_subcommand().unwrap().1)
     }
 
     #[test]
@@ -428,6 +478,76 @@ mod tests {
             for value in ["80", "100"] {
                 assert!(parse(&[name, value]).is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn diagnostics_is_separate_from_assembly_options() {
+        for name in ["diag", "diagnose"] {
+            let m = command()
+                .try_get_matches_from([
+                    "turboasm",
+                    name,
+                    "--input",
+                    "reads.fq.gz",
+                    "--contigs",
+                    "contigs.fa",
+                    "--out-dir",
+                    "qc",
+                ])
+                .unwrap();
+            let config = diagnostics_config(m.subcommand_matches("diag").unwrap());
+            assert_eq!(config.contigs, PathBuf::from("contigs.fa"));
+            assert!(!config.nanopore);
+        }
+        assert!(
+            command()
+                .try_get_matches_from([
+                    "turboasm",
+                    "diag",
+                    "--input",
+                    "reads.fq",
+                    "--contigs",
+                    "contigs.fa",
+                    "--out-dir",
+                    "qc",
+                    "--k-max",
+                    "10"
+                ])
+                .is_err()
+        );
+        assert!(parse(&["--contigs", "contigs.fa"]).is_err());
+    }
+
+    #[test]
+    fn top_level_requires_a_subcommand_and_keeps_task_options_scoped() {
+        let help = command().render_help().to_string();
+        assert!(help.contains("asm"));
+        assert!(help.contains("diag"));
+        assert!(!help.contains("--input"));
+        assert!(!help.contains("--contigs"));
+        assert_eq!(
+            command()
+                .try_get_matches_from(["turboasm"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+        assert_eq!(
+            command()
+                .try_get_matches_from(["turboasm", "--input", "reads.fq", "--out-dir", "assembly"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnknownArgument
+        );
+        for name in ["asm", "diag"] {
+            assert_eq!(
+                command()
+                    .try_get_matches_from(["turboasm", name])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::MissingRequiredArgument
+            );
         }
     }
 }

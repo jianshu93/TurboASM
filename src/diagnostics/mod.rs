@@ -1,0 +1,401 @@
+//! Optional, read-only assembly diagnostics. This module never edits an assembly.
+mod html;
+mod repeats;
+pub mod rp;
+
+use crate::{
+    dedup::ContigRecord,
+    read_validation::{self, ValidationConfig, ValidationReport},
+};
+use anyhow::{Context, Result, bail, ensure};
+pub use repeats::{RepeatAssessment, RepeatInterval};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Debug)]
+pub struct DiagnosticsConfig {
+    pub inputs: Vec<PathBuf>,
+    pub contigs: PathBuf,
+    pub out_dir: PathBuf,
+    pub circular_metadata: Option<PathBuf>,
+    pub nanopore: bool,
+    pub threads: usize,
+    pub memory_gb: usize,
+    pub rp_models: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    pub software: serde_json::Value,
+    pub paper: String,
+    pub notes: Vec<String>,
+    pub validation: ValidationReport,
+    /// None means topology was not supplied; do not call such a contig linear.
+    pub circular_status: Vec<Option<bool>>,
+    pub repeats: Vec<RepeatAssessment>,
+    pub rp: Vec<rp::RpAssessment>,
+}
+
+fn topology(value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "circular" => Ok(true),
+        "false" | "0" | "linear" => Ok(false),
+        _ => {
+            bail!("unrecognized circular status {value:?}; expected true/false or circular/linear")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Topology {
+    circular: bool,
+    length: Option<usize>,
+}
+
+fn read_topology(path: &Path) -> Result<HashMap<String, Topology>> {
+    let reader = BufReader::new(
+        File::open(path)
+            .with_context(|| format!("opening topology metadata {}", path.display()))?,
+    );
+    let mut result = HashMap::new();
+    let mut columns: Option<(usize, usize, Option<usize>)> = None;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = line.split('\t').collect();
+        let item = if let Some((id, circular, length)) = columns {
+            ensure!(
+                fields.len() > id.max(circular).max(length.unwrap_or(0)),
+                "short row in topology TSV"
+            );
+            Some((
+                fields[id].to_owned(),
+                Topology {
+                    circular: topology(fields[circular])?,
+                    length: length
+                        .map(|i| {
+                            fields[i]
+                                .parse::<usize>()
+                                .context("invalid topology length")
+                        })
+                        .transpose()?,
+                },
+            ))
+        } else if fields.first() == Some(&"S") {
+            ensure!(
+                fields.len() >= 3,
+                "invalid GFA segment in {}",
+                path.display()
+            );
+            fields
+                .iter()
+                .skip(3)
+                .find_map(|s| s.strip_prefix("TP:Z:"))
+                .map(|s| -> Result<_> {
+                    let tagged_length = fields
+                        .iter()
+                        .skip(3)
+                        .find_map(|s| s.strip_prefix("LN:i:"))
+                        .map(|s| s.parse::<usize>().context("invalid GFA length"))
+                        .transpose()?;
+                    let sequence_length = (fields[2] != "*").then_some(fields[2].len());
+                    ensure!(
+                        tagged_length
+                            .zip(sequence_length)
+                            .is_none_or(|(a, b)| a == b),
+                        "inconsistent GFA length for {}",
+                        fields[1]
+                    );
+                    Ok((
+                        fields[1].to_owned(),
+                        Topology {
+                            circular: topology(s)?,
+                            length: tagged_length.or(sequence_length),
+                        },
+                    ))
+                })
+                .transpose()?
+        } else if matches!(
+            fields.first(),
+            Some(&"H" | &"L" | &"P" | &"W" | &"C" | &"J" | &"E" | &"F" | &"G" | &"O" | &"U")
+        ) {
+            None
+        } else {
+            let id = fields
+                .iter()
+                .position(|s| matches!(*s, "contig" | "id" | "name"));
+            let circular = fields.iter().position(|s| *s == "circular");
+            ensure!(
+                id.is_some() && circular.is_some(),
+                "topology TSV needs contig and circular columns (or supply a GFA with TP:Z tags)"
+            );
+            let length = fields.iter().position(|s| *s == "length");
+            columns = Some((id.unwrap(), circular.unwrap(), length));
+            None
+        };
+        if let Some((id, topology)) = item {
+            if let Some(previous) = result.insert(id.clone(), topology) {
+                ensure!(previous == topology, "conflicting topology for {id}");
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn load_contigs(
+    path: &Path,
+    metadata: Option<&Path>,
+) -> Result<(Vec<ContigRecord>, Vec<Option<bool>>)> {
+    let mut reader = needletail::parse_fastx_file(path)
+        .with_context(|| format!("opening contigs {}", path.display()))?;
+    let mut records = Vec::new();
+    let mut status = Vec::new();
+    let mut names = HashSet::new();
+    while let Some(record) = reader.next() {
+        let record = record.context("reading assembly FASTA")?;
+        let header = std::str::from_utf8(record.id()).context("contig header is not UTF-8")?;
+        let mut fields = header.split_whitespace();
+        let id = fields.next().context("empty contig identifier")?.to_owned();
+        ensure!(names.insert(id.clone()), "duplicate contig identifier {id}");
+        ensure!(!record.seq().is_empty(), "empty contig {id}");
+        ensure!(
+            record.seq().len() <= i32::MAX as usize,
+            "contig {id} exceeds mapper coordinate range"
+        );
+        let mut circular = None;
+        for field in fields {
+            if let Some(value) = field
+                .strip_prefix("circular=")
+                .or_else(|| field.strip_prefix("TP:Z:"))
+            {
+                let value = topology(value)?;
+                ensure!(
+                    circular.is_none_or(|old| old == value),
+                    "conflicting topology in header {id}"
+                );
+                circular = Some(value);
+            }
+        }
+        let sequence = record
+            .seq()
+            .iter()
+            .map(|b| match b.to_ascii_uppercase() {
+                b'A' => b'A',
+                b'C' => b'C',
+                b'G' => b'G',
+                b'T' | b'U' => b'T',
+                _ => b'N',
+            })
+            .collect();
+        records.push(ContigRecord {
+            id,
+            sequence,
+            coverage: 0.0,
+            circular: circular.unwrap_or(false),
+        });
+        status.push(circular);
+    }
+    ensure!(!records.is_empty(), "no contigs found");
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let automatic = [
+        parent.join("contig_classification.tsv"),
+        parent.join("assembly_graph.gfa"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    if let Some(metadata) = metadata.or(automatic.as_deref()) {
+        log::info!("Reading circular status from {}", metadata.display());
+        let labels = read_topology(metadata)?;
+        for (record, status) in records.iter_mut().zip(&mut status) {
+            if let Some(&label) = labels.get(&record.id) {
+                let value = label.circular;
+                ensure!(
+                    label.length.is_none_or(|n| n == record.sequence.len()),
+                    "topology metadata length disagrees with contig {}; use metadata from this assembly",
+                    record.id
+                );
+                ensure!(
+                    status.is_none_or(|old| old == value),
+                    "header and topology metadata disagree for {}",
+                    record.id
+                );
+                *status = Some(value);
+                record.circular = value;
+            }
+        }
+    }
+    Ok((records, status))
+}
+
+pub fn run(config: &DiagnosticsConfig) -> Result<()> {
+    ensure!(
+        config.threads > 0 && config.memory_gb > 0 && config.memory_gb <= 1024,
+        "diagnostics threads and memory budget must be positive (memory <=1024 GiB)"
+    );
+    ensure!(
+        !config.inputs.is_empty(),
+        "at least one input read file is required"
+    );
+    for path in config.inputs.iter().chain(std::iter::once(&config.contigs)) {
+        ensure!(
+            path.is_file(),
+            "input file does not exist: {}",
+            path.display()
+        );
+    }
+    if config.out_dir.exists() {
+        ensure!(
+            fs::read_dir(&config.out_dir)?.next().is_none(),
+            "diagnostics output directory must be empty: {}",
+            config.out_dir.display()
+        );
+    }
+    let (contigs, circular_status) =
+        load_contigs(&config.contigs, config.circular_metadata.as_deref())?;
+    fs::create_dir_all(&config.out_dir)?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".diagnostics-")
+        .tempdir_in(&config.out_dir)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(config.threads)
+        .build()?;
+    let started = Instant::now();
+    let report = pool.install(|| -> Result<DiagnosticsReport> {
+        log::info!("Diagnosing {} contigs; {} have known circular status", contigs.len(), circular_status.iter().filter(|s| s.is_some()).count());
+        // Check RP models and annotate eligible circles before mapping reads.
+        let rp = rp::assess(&contigs, &rp::RpConfig { threads: config.threads, models: config.rp_models.clone() }, scratch.path())?;
+        let repeats = repeats::assess(&contigs)?;
+        let validation_config = ValidationConfig {
+            nanopore: config.nanopore, memory_gb: config.memory_gb,
+            min_identity: 0.0, min_alignment: 0, clip_overhang: 1,
+            clip_tolerance: 0, min_clip_reads: 11,
+            ..ValidationConfig::default()
+        };
+        let validation = read_validation::validate_fastx(&contigs, &config.inputs, &validation_config, scratch.path())?;
+        Ok(DiagnosticsReport {
+            schema_version: 1,
+            software: serde_json::json!({
+                "turboasm": env!("CARGO_PKG_VERSION"),
+                "hmmer_pure_rs": "0.10.0",
+                "hmmer_revision": "c58fa4484adbce44a2580b1626d3a104f709b327",
+                "frag_gene_scan_rs": "1.0.1",
+                "frag_gene_scan_rs_repository": "https://gitlab.com/Jianshu_Zhao/fraggenescanrs",
+                "frag_gene_scan_rs_revision": "7bb6708a22786d9840d5f249993ae60cd15b7dd8",
+                "frag_gene_scan_rs_mode": "in-process library; embedded complete training model",
+                "rp_models": config.rp_models.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "bundled resources/rp/ribosomal.hmm.gz; see resources/rp/provenance.json".into()),
+                "bundled_rp_provenance": serde_json::from_str::<serde_json::Value>(include_str!("../../resources/rp/provenance.json"))?,
+            }),
+            paper: "https://www.nature.com/articles/s41587-025-02971-8".into(),
+            notes: vec![
+                "Screening flags identify regions to inspect; they do not establish assembly errors or strain phasing accuracy.".into(),
+                "Coordinates in JSON/TSV are zero-based, half-open; the HTML shows one-based positions.".into(),
+                "Coverage uses CIGAR M/= /X bases, unioned per source read and contig across retained primary, supplementary and secondary mappings; deletions do not provide base coverage. No additional identity, length or MAPQ filter is applied.".into(),
+                "Bounded reference panels and retained alternative mappings differ from the paper's single minimap2 -p1 mapping. These are paper-inspired diagnostics, not a bit-identical reproduction of anvi'o statistics.".into(),
+                "Known circular references are doubled, projected modulo length and deduplicated; artificial reference-end clipping is suppressed. Unknown topology is mapped linearly and cannot establish either circular flag.".into(),
+                "Zero-coverage flags require an exact interval strictly longer than 1000 bp. Display bins never determine the flags.".into(),
+                "Exact-site clipping flags require >10 distinct aligned reads and clipped/depth >=1 at the aligned base; first/last 100 bp of linear references are excluded. Low-support clipping remains visible in display bins. Conservative no-spanning-read alarms are reported separately.".into(),
+                "Repeat-rich circles: length <50000 bp, repeat union >70%, off-diagonal alignments >200 bp and >=80% identity. Rust seeded self-alignment differs in sensitivity from the paper's BLAST search.".into(),
+                "Exact direct/inverted suffix-array matches establish a repeat-coverage lower bound. Imperfect self-alignment is skipped when exact matches already establish a positive flag or a conservative anchor-work bound exceeds 500000. Work-capped negative results are explicitly incomplete, not clean assessments.".into(),
+                "RP circles: length <500000 bp and >=3 distinct ribosomal-protein families, predicted with FragGeneScanRs and searched with hmmer-pure-rs. Gene-caller differences from the paper's Prodigal can change calls.".into(),
+            ], validation, circular_status, repeats, rp,
+        })
+    })?;
+    let mut json = BufWriter::new(File::create(config.out_dir.join("report.json"))?);
+    serde_json::to_writer(&mut json, &report)?;
+    json.flush()?;
+    let mut summary = BufWriter::new(File::create(config.out_dir.join("summary.tsv"))?);
+    writeln!(
+        summary,
+        "contig\tlength\tcircular\tmean_depth\tzero_gaps_gt_1kb\texact_clipping_flags\tconservative_clipping_alarms\trepeat_fraction\trepeat_rich_circle\trp_families\trp_circle"
+    )?;
+    for (i, c) in report.validation.contigs.iter().enumerate() {
+        writeln!(
+            summary,
+            "{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}",
+            c.id,
+            c.length,
+            report.circular_status[i].map_or("unknown", |v| if v { "true" } else { "false" }),
+            c.mean_depth,
+            c.zero_coverage_gaps.len(),
+            c.paper_clipping_events.iter().filter(|e| e.flag).count(),
+            c.clipping_alarms.len(),
+            report.repeats[i].repeat_fraction,
+            report.repeats[i].flag,
+            report.rp[i].family_count,
+            report.rp[i].flag
+        )?;
+    }
+    summary.flush()?;
+    html::write_report(&config.out_dir, &report)?;
+    log::info!(
+        "Diagnostics finished in {:.3}s; open {}",
+        started.elapsed().as_secs_f64(),
+        config.out_dir.join("report.html").display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn topology_is_explicit_and_metadata_never_invents_linear_labels() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fasta = dir.path().join("contigs.fasta");
+        fs::write(&fasta, ">a\nACGT\n>b circular=true\nACGT\n>c\nACGT\n")?;
+        fs::write(
+            dir.path().join("contig_classification.tsv"),
+            "contig\tlength\tcircular\na\t4\tfalse\nb\t4\ttrue\n",
+        )?;
+        let (_, status) = load_contigs(&fasta, None)?;
+        assert_eq!(status, vec![Some(false), Some(true), None]);
+        fs::write(dir.path().join("bad.gfa"), "S\tb\tACGT\tTP:Z:linear\n")?;
+        assert!(load_contigs(&fasta, Some(&dir.path().join("bad.gfa"))).is_err());
+        Ok(())
+    }
+    #[test]
+    fn duplicated_identifiers_are_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fasta = dir.path().join("contigs.fasta");
+        fs::write(&fasta, ">a\nACGT\n>a\nACGT\n")?;
+        assert!(load_contigs(&fasta, None).is_err());
+        Ok(())
+    }
+    #[test]
+    fn tsv_identifiers_can_equal_gfa_record_names() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("topology.tsv");
+        fs::write(&file, "contig\tcircular\nS\ttrue\nL\tfalse\n")?;
+        let labels = read_topology(&file)?;
+        assert_eq!(labels.get("S").map(|s| s.circular), Some(true));
+        assert_eq!(labels.get("L").map(|s| s.circular), Some(false));
+        Ok(())
+    }
+    #[test]
+    fn stale_topology_lengths_fail_before_annotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fasta = dir.path().join("contigs.fasta");
+        fs::write(&fasta, ">a\nACGT\n")?;
+        fs::write(
+            dir.path().join("contig_classification.tsv"),
+            "contig\tlength\tcircular\na\t5\ttrue\n",
+        )?;
+        assert!(load_contigs(&fasta, None).is_err());
+        fs::remove_file(dir.path().join("contig_classification.tsv"))?;
+        fs::write(
+            dir.path().join("assembly_graph.gfa"),
+            "H\tVN:Z:1.0\nS\ta\t*\tLN:i:5\tTP:Z:circular\n",
+        )?;
+        assert!(load_contigs(&fasta, None).is_err());
+        Ok(())
+    }
+}
