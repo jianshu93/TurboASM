@@ -974,6 +974,9 @@ fn record_graph_phase(
 /// Report meaningful graph high-water increases at the phase that observed
 /// them, including temporary allocations already released at this boundary.
 pub(crate) fn record_graph_memory(k: usize, name: &str) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static REPORTED_PEAK: AtomicU64 = AtomicU64::new(0);
     let peak = crate::pipeline::peak_rss_bytes();
@@ -983,7 +986,7 @@ pub(crate) fn record_graph_memory(k: usize, name: &str) {
     }
     REPORTED_PEAK.fetch_max(peak, Ordering::Relaxed);
     if let Some(current) = crate::pipeline::current_rss_bytes() {
-        log::info!(
+        log::debug!(
             "Graph memory k'={k} after {name}: current RSS {:.3} GB; process peak RSS {:.3} GB",
             current as f64 / 1e9,
             peak as f64 / 1e9,
@@ -1266,23 +1269,24 @@ impl MetaMdbg {
         );
         record_graph_phase(k, "compact_key_spellings", rebound, &mut phase_seconds);
         observer("raw_unitigs", &graph, &support)?;
-        let (raw_unitigs, spelling_bytes, abundance_bytes, member_bytes) =
-            graph.nodes.iter().flatten().fold(
-                (0usize, 0usize, 0usize, 0usize),
-                |(count, tokens, abundances, members), node| {
+        let raw_unitigs = graph.nodes.iter().flatten().count();
+        let raw_edges = graph.edge_count();
+        if log::log_enabled!(log::Level::Debug) {
+            let (spelling_bytes, abundance_bytes, member_bytes) = graph.nodes.iter().flatten().fold(
+                (0usize, 0usize, 0usize),
+                |(tokens, abundances, members), node| {
                     (
-                        count + 1,
                         tokens + node.tokens.payload_bytes(),
                         abundances + node.abundances.capacity() * std::mem::size_of::<u32>(),
                         members + node.members.capacity() * std::mem::size_of::<usize>(),
                     )
                 },
             );
-        let raw_edges = graph.edge_count();
-        log::info!(
-            "k'={k} raw graph: {key_count} keys, {raw_unitigs} physical unitigs / {} node capacity, {raw_edges} bidirected links; {spelling_bytes} logical spelling bytes, {abundance_bytes} abundance / {member_bytes} member allocated bytes",
-            graph.nodes.capacity(),
-        );
+            log::debug!(
+                "k'={k} raw graph: {key_count} keys, {raw_unitigs} physical unitigs / {} node capacity, {raw_edges} bidirected links; {spelling_bytes} logical spelling bytes, {abundance_bytes} abundance / {member_bytes} member allocated bytes",
+                graph.nodes.capacity(),
+            );
+        }
         graph.graph.log_storage(k, "raw");
         support.log_storage(k, "raw");
         record_graph_phase(k, "raw_graph_total", started, &mut phase_seconds);
@@ -1308,7 +1312,7 @@ impl MetaMdbg {
         let graph: UnitigGraph = restore_graph_state(raw_backup)?;
         let mut support: KeyTable = restore_graph_state(support_backup)?;
         record_graph_phase(k, "raw_state_restore", started, &mut phase_seconds);
-        log::info!(
+        log::debug!(
             "k'={k} restored graph node storage: {} / {} nodes (length / capacity)",
             graph.nodes.len(),
             graph.nodes.capacity()
@@ -1344,7 +1348,7 @@ impl MetaMdbg {
             selected_links.sort_unstable();
             selected_links.dedup();
         }
-        log::info!(
+        log::debug!(
             "k'={k} selected links: {} retained (requested={export_links})",
             selected_links.len()
         );

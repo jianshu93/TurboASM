@@ -406,7 +406,7 @@ impl KeyTable {
         self.words.bytes()
     }
     pub(crate) fn log_storage(&self, k: usize, phase: &str) {
-        log::info!(
+        log::debug!(
             "k'={k} key storage after {phase}: {} live; entries {}/{} slots ({:.3} GB allocated); fingerprints {}/{} capacity; spellings {}/{} tokens ({:.3} GB allocated, {}-byte tokens)",
             self.live,
             self.entries.len(),

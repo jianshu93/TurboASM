@@ -569,10 +569,11 @@ fn assemble_graph(
             )?;
         }
         info!(
-            "k'={k}: {} keys, {} contigs ({:.2}s)",
+            "k'={k}: {} keys, {} contigs ({:.2}s); peak RSS {:.3} GB",
             pass.stats.admitted_kminmers,
             pass.stats.selected_contigs,
-            begin.elapsed().as_secs_f64()
+            begin.elapsed().as_secs_f64(),
+            peak_rss_bytes() as f64 / 1e9,
         );
         log::debug!(
             "k'={k}: {} raw unitigs, {} bidirected links, {} short archives, {} rescued keys",

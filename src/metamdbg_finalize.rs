@@ -450,7 +450,14 @@ fn native_masks(contigs: &[ContigRecord], config: &FinalizeConfig) -> Result<Mas
             // bounds with integer max/min; query completion order is immaterial.
             intervals.lock().unwrap().extend(mapped);
         });
-        log::info!(
+        if ranges.len() > 1 {
+            log::info!(
+                "DNA mask panels completed: {}/{}",
+                part + 1,
+                ranges.len()
+            );
+        }
+        log::debug!(
             "DNA mask panel {}/{}: index {:.3}s, queries {:.3}s; {} queries, {} MiB query budget, at most {} admitted jobs / {} MiB estimated; frozen peak {} MiB, post-index RSS {:?} MiB",
             part + 1,
             ranges.len(),
@@ -1154,9 +1161,12 @@ fn finalize_owned_impl(
         close,
     );
     log::info!(
-        "Final terminal trimming and circular closure completed in {:.3}s; {} eligible circles, {} / {} MiB admitted / configured estimated job budget",
+        "Final terminal trimming and circular closure completed in {:.3}s; {} eligible circles",
         closing_started.elapsed().as_secs_f64(),
         eligible_circles,
+    );
+    log::debug!(
+        "Circular-overlap admission: {} / {} MiB admitted / configured estimated job budget",
         budget / (1 << 20),
         configured_budget / (1 << 20)
     );

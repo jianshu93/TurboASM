@@ -122,6 +122,9 @@ impl CompactAdjacency {
     }
 
     pub(crate) fn log_storage(&self, k: usize, phase: &str) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
         let (mut arcs, mut capacity, mut hubs, mut hub_capacity) = (0usize, 0usize, 0usize, 0usize);
         for successors in &self.successors {
             arcs += successors.edges.len();
@@ -131,7 +134,7 @@ impl CompactAdjacency {
                 hub_capacity += index.capacity();
             }
         }
-        log::info!(
+        log::debug!(
             "k'={k} {phase} adjacency: {} / {} handles, {arcs} / {capacity} oriented arcs (length / capacity), {hubs} hub indexes / {hub_capacity} usable slots",
             self.successors.len(),
             self.successors.capacity(),

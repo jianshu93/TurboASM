@@ -469,8 +469,10 @@ pub(crate) fn compact_initial_graph(
     drop(unique);
     drop(ambiguous);
     phase(k, "compact_link_scratch_release", released, phases);
-    if let Some(current) = crate::pipeline::current_rss_bytes() {
-        log::info!(
+    if log::log_enabled!(log::Level::Debug)
+        && let Some(current) = crate::pipeline::current_rss_bytes()
+    {
+        log::debug!(
             "k'={k}: released initial-link scratch for {key_count} keys; {} physical unitigs; current RSS {:.3} GB; process peak RSS {:.3} GB",
             graph.nodes.len(),
             current as f64 / 1e9,

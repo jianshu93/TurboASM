@@ -151,6 +151,15 @@ Donor extraction follows native Edlib's edit-path ties and 1 MiB recursive
 split convention using bounded Myers checkpoints, before nucleotide POA.
 Nanopore minimizer-space POA retains its separate token alignment and consensus.
 
+Logging defaults to `INFO`: one concise summary per k′ graph pass, stage
+elapsed times/current and peak RSS, partition/panel progress and final assembly
+statistics. Graph storage capacities, per-phase memory diagnostics and mapping
+admission budgets are available at `DEBUG` through the existing logger:
+
+```sh
+RUST_LOG=turboasm=debug ./target/release/turboasm --input reads.fastq.gz --out-dir assembly
+```
+
 The primary assembly is `contigs.fasta`. Alternate and duplicate sequences are
 written separately, while `all_contigs.fasta` retains all classified sequences.
 `contig_classification.tsv`, `assembly_graph.gfa` and `run.json` provide the
