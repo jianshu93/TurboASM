@@ -1,32 +1,6 @@
 MIT License
 
-Copyright (c) 2026 TurboASM contributors
-
-Incorporated portions retain the following MIT copyright notices:
-
-SPOA:
-Copyright (c) 2016 Robert Vaser
-
-TurboANI:
-Copyright (c) 2026 Jianshu Zhao
-
-metaMDBG:
-Copyright (c) 2023 Gaëtan Benoit
-
-minipoa-rs:
-Copyright (c) 2025 Haodong Liu
-
-rammap:
-Copyright (c) 2026
-
-tab-hash:
-Copyright (c) 2019 Henning Timm
-
-mimalloc:
-Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
-
-mimalloc Rust wrapper:
-Copyright 2019 Octavian Oncescu
+Copyright (c) 2026  Jianshu Zhao
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
