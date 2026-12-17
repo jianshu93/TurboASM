@@ -1,3 +1,4 @@
+mod allocator_relief;
 pub mod ani;
 pub mod consensus;
 pub mod correction;
@@ -35,3 +36,8 @@ pub mod threading;
 pub mod windowed_graph_reads;
 
 pub(crate) mod sequence_spool;
+
+// Match the CLI allocator in the single module-test executable.
+#[cfg(all(test, feature = "mimalloc"))]
+#[global_allocator]
+static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

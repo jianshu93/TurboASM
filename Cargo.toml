@@ -1,26 +1,26 @@
 [package]
 name = "turboasm"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Metagenome long-read assembly with windowed SIMD minimizers and multi-k minimizer de Bruijn graphs"
+description = "Metagenome long-read assembly with universal minimizers and multi-k minimizer de Bruijn graphs"
+autobins = false
 autotests = false
 autoexamples = false
 autobenches = false
 
 [lib]
-test = false
 doctest = false
 bench = false
 
 [[bin]]
 name = "turboasm"
 path = "src/main.rs"
-test = false
 bench = false
 
 [dependencies]
+mimalloc = { version = "=0.1.52", optional = true }
 anyhow = "1"
 clap = "~4.5.60"
 env_logger = "0.11"
@@ -34,9 +34,10 @@ rayon = "=1.11.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 simd-minimizers = "=3.0.0"
+# The universal minimizer universe depends on the precise ntHash variant.
+seq-hash = "=0.2.1"
 rust-edlib = { version = "=0.7.1", features = ["avx512"] }
 tempfile = "3"
-
 
 bincode = "1"
 bitflags = "2"
@@ -48,7 +49,8 @@ indicatif = "0.17"
 murmur3 = "0.5.2"
 
 [features]
-default = []
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 poa-avx512 = []
 poa-scalar-dp = []
 

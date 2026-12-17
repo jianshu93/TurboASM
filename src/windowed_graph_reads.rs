@@ -1,5 +1,7 @@
-//! Segmented windowed graph sketches. Version two preserves N boundaries and
-//! uses checked 32/64-bit tokens; historical native caches are never reinterpreted.
+//! Segmented graph sketches for windowed, ntHash and Murmur3 selectors.
+//! Version two preserves N boundaries and uses checked 32/64-bit tokens;
+//! historical native caches are never reinterpreted. The codec stores ordered
+//! tokens; selector identity is checked by the retained source-store metadata.
 use crate::{
     metamdbg_graph_reads::NativeGraphReadStats,
     store::{GraphSketchSource, MetamdbgGraphSource, TokenRead},

@@ -245,6 +245,7 @@ fn periodic_flank(sequence: &[u8], config: SketchConfig, reverse: bool) -> Optio
         // side, counting HPC runs when compression is enabled. The k-mer
         // component also covers a run merging across the periodic join.
         Some(window) => config.k.checked_add(window.checked_sub(1)?)?,
+        None if config.is_nt_hash_universal() => config.k,
         None => config.k.checked_add(2)?,
     };
     let mut flank = Vec::new();
@@ -283,7 +284,7 @@ fn cyclic_anchors(
     // A periodic count/rotation check cannot join independently selected
     // segments across an ambiguous base. Linear C+1 inspection already keeps
     // sketch segments separate; fail closed here instead of flattening them.
-    if config.window_size.is_some() && sequence.iter().any(|base| !b"ACGT".contains(base)) {
+    if config.is_segmented_profile() && sequence.iter().any(|base| !b"ACGT".contains(base)) {
         return None;
     }
     let left = periodic_flank(sequence, config, true)?;

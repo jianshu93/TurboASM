@@ -1,7 +1,7 @@
 //! Bounded FASTX ingestion and disk-backed source reads/minimizer sketches.
 //!
 //! Only a fixed-size FASTX batch is retained during ingestion. Rayon workers
-//! normalize DNA, validate qualities, create SIMD sketches and pack reads. Later stages keep
+//! normalize DNA, validate qualities, create minimizer sketches and pack reads. Later stages keep
 //! one u64 file offset per read and retrieve individual reads with positional
 //! I/O, without sharing a seek cursor. Sketches are replayed in bounded batches.
 //! Scratch files are owned by the store and removed when it is dropped.
@@ -71,7 +71,7 @@ pub struct ReadStoreSnapshot {
     /// unchanged. Older snapshots deserialize to the unfiltered view.
     #[serde(default)]
     pub excluded_minimizers: Vec<u64>,
-    /// Persisted selector parameters for the windowed profile; old snapshots omit this.
+    /// Persisted selector parameters for modern segmented profiles; legacy snapshots omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketch_config: Option<SketchConfig>,
 }
@@ -98,7 +98,7 @@ pub struct TokenRead {
 
 pub trait GraphSketchSource {
     /// Width required by the source token encoding. Eight is conservative for
-    /// custom sources; compact native/windowed stores override this hint.
+    /// custom sources; compact native/segmented stores override this hint.
     fn graph_token_bytes(&self) -> usize {
         8
     }
@@ -129,7 +129,7 @@ impl<'a, S: GraphSketchSource> MetamdbgGraphSource<'a, S> {
             preserve_segments: false,
         }
     }
-    /// Windowed sketches preserve ambiguous-base boundaries throughout graph input.
+    /// Segmented sketches preserve ambiguous-base boundaries throughout graph input.
     pub fn segmented(source: &'a S, first_k: usize, purge_last_k: usize) -> Self {
         Self {
             preserve_segments: true,
@@ -332,11 +332,12 @@ impl ReadStore {
             config,
             dir,
             batch_bases,
-            if config.window_size.is_some() {
-                // Base-space recruitment consumes raw DNA offsets. Project HPC
-                // runs here once, before persisting the windowed source sketch.
+            if config.is_simd_profile() {
                 sketch_metamdbg
             } else {
+                // Native ReadParserFastMinimizer recruits in compressed-run
+                // coordinates. Murmur3 assembly sketches must keep that same
+                // convention; generic sketches still report raw DNA offsets.
                 sketch_metamdbg_native_positions
             },
             true,
@@ -503,13 +504,19 @@ impl ReadStore {
             offsets,
             max_read_length: stats.max_read_length,
             sketch_fn,
-            native_profile: native_profile && config.window_size.is_none(),
-            minimizer_profile: if config.window_size.is_some() {
+            native_profile: native_profile && !config.is_simd_profile(),
+            minimizer_profile: if config.is_murmur3() {
+                // Profile 8 is the former assembly/raw-offset convention.
+                // Keep it readable, but never reinterpret its saved offsets.
+                if native_profile { 9 } else { 7 }
+            } else if config.is_nt_hash_universal() {
+                if native_profile { 6 } else { 5 }
+            } else if config.window_size.is_some() {
                 if native_profile { 4 } else { 3 }
             } else {
                 u64::from(native_profile)
             },
-            selector_config: config.window_size.map(|_| config),
+            selector_config: config.is_segmented_profile().then_some(config),
             excluded_minimizers: HashSet::new(),
             partition_cache: None,
         };
@@ -526,8 +533,9 @@ impl ReadStore {
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
-    /// Historical native HPC sketches report compressed run indices. Windowed
-    /// and generic sketches retain raw positions, including after HPC extraction.
+    /// Native-compatible assembly HPC sketches report compressed run indices.
+    /// Generic, ntHash, windowed, and historical profile-8 sketches retain raw
+    /// positions, including after HPC extraction.
     /// This only describes coordinates, not ownership.
     pub fn uses_native_positions(&self) -> bool {
         self.native_profile
@@ -537,23 +545,48 @@ impl ReadStore {
         matches!(self.minimizer_profile, 3 | 4)
     }
 
+    /// Modern density profiles with explicit, persisted hash configuration.
+    pub fn uses_universal_minimizers(&self) -> bool {
+        matches!(self.minimizer_profile, 5..=9)
+    }
+
+    /// Window and ntHash selectors with SIMD hashing.
+    pub fn uses_simd_minimizers(&self) -> bool {
+        matches!(self.minimizer_profile, 3..=6)
+    }
+
+    pub fn uses_murmur3_minimizers(&self) -> bool {
+        matches!(self.minimizer_profile, 7 | 8 | 9)
+    }
+
+    /// Packed canonical tokens with explicit segmented DNA boundaries.
+    pub fn uses_segmented_minimizers(&self) -> bool {
+        matches!(self.minimizer_profile, 3..=9)
+    }
+
     /// Require an exact selector match before reusing persisted graph sketches.
     pub fn validate_selector(&self, config: SketchConfig) -> Result<()> {
         config.validate()?;
-        if self.uses_windowed_minimizers() {
+        ensure!(
+            self.minimizer_profile != 8,
+            "retained Murmur3 assembly uses obsolete raw HPC offsets; rebuild source sketches for native-compatible reconstruction"
+        );
+        if self.uses_segmented_minimizers() {
             let stored = self
                 .selector_config
-                .context("windowed snapshot lacks selector parameters")?;
+                .context("segmented snapshot lacks selector parameters")?;
             ensure!(
-                config.window_size == stored.window_size
+                config.profile_id() == stored.profile_id()
+                    && config.window_size == stored.window_size
                     && config.k == stored.k
-                    && config.homopolymer_compression == stored.homopolymer_compression,
-                "retained windowed minimizer parameters differ from requested k/window/HPC"
+                    && config.homopolymer_compression == stored.homopolymer_compression
+                    && (!stored.is_universal() || config.density == stored.density),
+                "retained minimizer selector differs from requested scheme/hash/k/density/window/HPC"
             );
         } else {
             ensure!(
-                config.window_size.is_none(),
-                "legacy density sketches cannot be reused by the windowed SIMD profile"
+                !config.is_segmented_profile(),
+                "legacy density sketches cannot be reused by a segmented selector profile"
             );
         }
         Ok(())
@@ -565,13 +598,19 @@ impl ReadStore {
         assert_eq!(
             config.window_size.is_some(),
             self.uses_windowed_minimizers(),
-            "cannot mix windowed and legacy minimizer profiles"
+            "cannot mix windowed and density minimizer profiles"
+        );
+        assert_eq!(
+            config.is_universal(),
+            self.uses_universal_minimizers(),
+            "cannot mix universal and legacy minimizer profiles"
         );
         if let Some(stored) = self.selector_config {
             assert!(
-                config.k == stored.k
+                config.profile_id() == stored.profile_id()
+                    && config.k == stored.k
                     && config.homopolymer_compression == stored.homopolymer_compression,
-                "re-extraction must preserve k and homopolymer compression"
+                "re-extraction must preserve selector hash, k and homopolymer compression"
             );
         }
         let mut read = (self.sketch_fn)(sequence, read_id, config);
@@ -583,11 +622,11 @@ impl ReadStore {
     /// never rewritten. Coordinates of retained anchors remain unchanged.
     pub fn set_excluded_minimizers(&mut self, tokens: &[u64]) -> Result<()> {
         ensure!(
-            (self.native_profile || self.uses_windowed_minimizers()),
+            (self.native_profile || self.uses_segmented_minimizers()),
             "excluded source minimizers require the native token profile"
         );
         ensure!(
-            self.uses_windowed_minimizers()
+            self.uses_segmented_minimizers()
                 || tokens.iter().all(|&token| u32::try_from(token).is_ok()),
             "excluded source minimizer exceeds the native u32 token alphabet"
         );
@@ -617,7 +656,7 @@ impl ReadStore {
     /// sketch parameters must still come from the saved AssemblyConfig.
     pub fn validate_native_input_stats(&self, stats: &InputStats) -> Result<()> {
         ensure!(
-            self.native_profile || self.minimizer_profile == 4,
+            self.native_profile || matches!(self.minimizer_profile, 4 | 6 | 8),
             "retained replay requires an assembly minimizer profile"
         );
         ensure!(
@@ -706,22 +745,27 @@ impl ReadStore {
         ensure!(&magic == INDEX_MAGIC, "invalid persisted read-store index");
         let profile = read_u64(&mut input)?;
         ensure!(
-            matches!(profile, 0 | 1 | 3 | 4),
+            matches!(profile, 0 | 1 | 3 | 4 | 5 | 6 | 7 | 8 | 9),
             "unknown or obsolete persisted minimizer coordinate profile; rebuild source sketches"
         );
-        if matches!(profile, 3 | 4) {
+        if matches!(profile, 3..=9) {
             let config = snapshot
                 .sketch_config
-                .context("windowed snapshot requires its exact selector configuration")?;
+                .context("segmented snapshot requires its exact selector configuration")?;
             config.validate()?;
             ensure!(
-                config.window_size.is_some(),
-                "windowed snapshot lacks a minimizer window"
+                match profile {
+                    3 | 4 => config.window_size.is_some(),
+                    5 | 6 => config.is_nt_hash_universal(),
+                    7 | 8 | 9 => config.is_murmur3(),
+                    _ => unreachable!(),
+                },
+                "persisted segmented profile disagrees with its selector scheme/hash parameters"
             );
         } else {
             ensure!(
                 snapshot.sketch_config.is_none(),
-                "legacy snapshot cannot declare windowed selector parameters"
+                "legacy snapshot cannot declare segmented selector parameters"
             );
         }
         let count = usize::try_from(read_u64(&mut input)?)?;
@@ -783,12 +827,12 @@ impl ReadStore {
             read_lengths,
             offsets,
             max_read_length,
-            native_profile: profile == 1,
+            native_profile: matches!(profile, 1 | 9),
             minimizer_profile: profile,
             selector_config: snapshot.sketch_config,
             sketch_fn: match profile {
-                1 => sketch_metamdbg_native_positions,
-                4 => sketch_metamdbg,
+                1 | 9 => sketch_metamdbg_native_positions,
+                4 | 6 | 8 => sketch_metamdbg,
                 _ => sketch,
             },
             excluded_minimizers: HashSet::new(),
@@ -1349,4 +1393,104 @@ fn read_u64(reader: &mut impl Read) -> Result<u64> {
     let mut bytes = [0; 8];
     reader.read_exact(&mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn assembly_store_preserves_native_hpc_coordinates_across_snapshot_replay() {
+        use std::io::{Seek, SeekFrom, Write};
+        use super::ReadStore;
+        use crate::minimizer::{DensitySelector, SketchConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut seed = 4507u64;
+        let sequence: Vec<_> = (0..7000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                b"ACGT"[(seed >> 24) as usize & 3]
+            })
+            .flat_map(|base| [base, base])
+            .collect();
+        let input = directory.path().join("reads.fa");
+        std::fs::write(&input, [b">read\n".as_slice(), &sequence, b"\n"].concat()).unwrap();
+        let cfg = SketchConfig {
+            k: 15,
+            density: 0.025,
+            homopolymer_compression: true,
+            window_size: None,
+            density_selector: DensitySelector::Murmur3,
+        };
+        let records = |store: &ReadStore| {
+            let mut rows = Vec::new();
+            store
+                .for_each_sketch_batch(1 << 20, |batch| {
+                    rows.extend(
+                        batch
+                            .iter()
+                            .flat_map(|r| r.segments.iter().flatten())
+                            .map(|m| (m.start, m.end, m.token)),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            rows
+        };
+        let (mut assembly, stats) =
+            ReadStore::create_metamdbg(&[&input], 0, cfg, directory.path(), 1 << 20).unwrap();
+        let (legacy, _) = ReadStore::create_metamdbg(
+            &[&input],
+            0,
+            SketchConfig {
+                density_selector: DensitySelector::NativeMurmur,
+                ..cfg
+            },
+            directory.path(),
+            1 << 20,
+        )
+        .unwrap();
+        let expected = records(&legacy);
+        assert!(!expected.is_empty());
+        assert!(assembly.uses_native_positions());
+        assert_eq!(records(&assembly), expected);
+        let snapshot = assembly.persist_snapshot(directory.path()).unwrap();
+        drop(assembly);
+        let reopened = ReadStore::reopen_snapshot(&snapshot).unwrap();
+        reopened.validate_selector(cfg).unwrap();
+        reopened.validate_native_input_stats(&stats).unwrap();
+        assert!(reopened.uses_native_positions());
+        assert_eq!(records(&reopened), expected);
+        let fresh = reopened.resketch(&sequence, 0, cfg);
+        assert_eq!(
+            fresh
+                .segments
+                .iter()
+                .flatten()
+                .map(|m| (m.start, m.end, m.token))
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        // The old raw-offset assembly profile remains inspectable, but cannot
+        // silently enter a new native-coordinate assembly replay.
+        drop(reopened);
+        let mut index = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&snapshot.index_path)
+            .unwrap();
+        index.seek(SeekFrom::Start(8)).unwrap();
+        index.write_all(&8u64.to_le_bytes()).unwrap();
+        drop(index);
+        let obsolete = ReadStore::reopen_snapshot(&snapshot).unwrap();
+        assert!(!obsolete.uses_native_positions());
+        assert!(
+            obsolete
+                .validate_selector(cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("raw HPC offsets")
+        );
+    }
 }

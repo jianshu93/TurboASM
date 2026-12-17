@@ -919,7 +919,20 @@ impl<'a> PathBuilder<'a> {
         builder
     }
     fn prepare_native_cache(&mut self) -> Result<()> {
-        for pair in native_planned_pairs(self.alignments) {
+        let pairs = native_planned_pairs(self.alignments);
+        // Keep tiny targets and one-worker runs on their original path. A fixed
+        // number of chunks, rather than map_init jobs, bounds retained caches
+        // even when nested mapper index work suspends a chunk's Rayon task.
+        if pairs.len() >= 64
+            && rayon::current_num_threads() > 1
+            && self.reads.sequences.is_empty()
+            && self.errors.is_empty()
+        {
+            if self.prepare_native_cache_parallel(&pairs)? {
+                return Ok(());
+            }
+        }
+        for pair in pairs {
             let source = self.positions[&pair.0];
             let reference = self.reads.get(&self.alignments[source])?;
             let query = self.reads.get(&self.alignments[self.positions[&pair.1]])?;
@@ -938,6 +951,132 @@ impl<'a> PathBuilder<'a> {
         }
         Ok(())
     }
+    /// Return false without doing work when the target is too small or its
+    /// original read-cache allowance cannot cover parallel source groups.
+    fn prepare_native_cache_parallel(&mut self, pairs: &[(usize, usize)]) -> Result<bool> {
+        struct SourceGroup {
+            source: usize,
+            // Original pair ordinal and query placement; source order is the
+            // order of first appearance, and each source keeps its pair order.
+            queries: Vec<(usize, usize)>,
+        }
+        struct PairResult {
+            ordinal: usize,
+            bounds: Vec<Bounds>,
+            error: Option<(usize, bool)>,
+            alignments: usize,
+            errors: usize,
+        }
+        let mut group_for_source = HashMap::new();
+        let mut groups: Vec<SourceGroup> = Vec::new();
+        for (ordinal, &(source_id, query_id)) in pairs.iter().enumerate() {
+            let group = *group_for_source.entry(source_id).or_insert_with(|| {
+                groups.push(SourceGroup {
+                    source: self.positions[&source_id],
+                    queries: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            groups[group]
+                .queries
+                .push((ordinal, self.positions[&query_id]));
+        }
+        let workers = rayon::current_num_threads().min(4).min(groups.len() / 32);
+        if workers < 2 {
+            return Ok(false);
+        }
+        let longest_read = self
+            .alignments
+            .iter()
+            .map(|placement| placement.read_length)
+            .max()
+            .unwrap_or(0);
+        // All worker cache allowances together stay below the one original
+        // cache allowance. Reserve additional room for live references and
+        // decode/reverse-complement buffers outside the caches. If a source
+        // cannot fit without an oversized cache entry, use the serial path.
+        let transient_margin = longest_read.saturating_mul(4);
+        let cache_per_worker = self
+            .reads
+            .budget
+            .saturating_sub(transient_margin.saturating_mul(workers - 1))
+            / workers;
+        if cache_per_worker < longest_read.saturating_mul(2) {
+            return Ok(false);
+        }
+        let chunk_size = groups.len().div_ceil(workers);
+        let placements = self.alignments;
+        let store = self.reads.store;
+        let nanopore = self.nanopore;
+        let coverage = self.coverage;
+        let computed: Vec<Result<Vec<PairResult>>> = groups
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut worker = PathBuilder::new(
+                    placements,
+                    store,
+                    cache_per_worker.saturating_mul(2),
+                    nanopore,
+                    coverage,
+                );
+                let mut results = Vec::new();
+                for group in chunk {
+                    let source_id = placements[group.source].read_id;
+                    for (within_source, &(ordinal, query)) in group.queries.iter().enumerate() {
+                        let before_alignments = worker.alignment_count;
+                        let before_errors = worker.error_count;
+                        let reference = worker.reads.get(&placements[group.source])?;
+                        let query_sequence = worker.reads.get(&placements[query])?;
+                        let mapper = overlap_index(&reference, nanopore, false)?;
+                        let mut bounds = compute_alignments(
+                            &mapper,
+                            reference.len(),
+                            &query_sequence,
+                            &mut worker.mapping_session,
+                        )?;
+                        worker.alignment_count += 1;
+                        let erroneous = worker.erroneous_with_mapper(
+                            group.source,
+                            &reference,
+                            &mapper,
+                            Some((placements[query].read_id, &bounds)),
+                        )?;
+                        for alignment in &mut bounds {
+                            alignment.cigar = Vec::new();
+                        }
+                        results.push(PairResult {
+                            ordinal,
+                            bounds,
+                            error: (within_source == 0).then_some((source_id, erroneous)),
+                            alignments: worker.alignment_count - before_alignments,
+                            errors: worker.error_count - before_errors,
+                        });
+                    }
+                    worker.errors.remove(&source_id);
+                }
+                Ok(results)
+            })
+            .collect();
+        let mut ordered = Vec::with_capacity(pairs.len());
+        for chunk in computed {
+            ordered.extend(chunk?);
+        }
+        // No output follows completion order. Preserve the first MAP result
+        // reused for each source's error support and the original insert order,
+        // including the last insert if a planned pair appears more than once.
+        ordered.sort_unstable_by_key(|result| result.ordinal);
+        for result in ordered {
+            self.alignment_count += result.alignments;
+            self.error_count += result.errors;
+            if let Some((source_id, erroneous)) = result.error {
+                self.errors.insert(source_id, erroneous);
+            }
+            self.planned_map
+                .insert(pairs[result.ordinal], result.bounds);
+        }
+        Ok(true)
+    }
+
     fn erroneous(&mut self, index: usize) -> Result<bool> {
         let target = &self.alignments[index];
         let id = target.read_id;

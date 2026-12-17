@@ -1,4 +1,4 @@
-//! Minimizer-space correction with legacy and windowed SIMD sketch profiles.
+//! Minimizer-space correction with native and segmented density/window profiles.
 //!
 //! Recruitment retains a coverage queue at every matched minimizer, rather
 //! than imposing a whole-read donor cap. The active native positional chainer,
@@ -26,6 +26,10 @@ use tempfile::TempPath;
 
 const MAGIC: &[u8; 8] = b"TASMNCR1";
 const WINDOWED_MAGIC: &[u8; 8] = b"TASWNC02";
+const UNIVERSAL_MAGIC: &[u8; 8] = b"TASUNC01";
+const MURMUR3_V1_MAGIC: &[u8; 8] = b"TASMUC01";
+// V2 restores native sparse fallback for complexity-filtered Murmur targets.
+const MURMUR3_MAGIC: &[u8; 8] = b"TASMUC02";
 
 #[derive(Clone, Debug)]
 pub struct NativeCorrectionConfig {
@@ -50,7 +54,7 @@ pub struct NativeCorrectionStats {
     pub recruited_overlaps: u64,
     pub accepted_overlaps: u64,
     /// Legacy: native u32 source_id*token, promoted before read-length scaling.
-    /// Windowed: full u64 token/source product. Both accumulate wrapping u64;
+    /// Segmented profiles: full u64 token/source product. Both accumulate wrapping u64;
     /// this is a diagnostic sum, not a unique content fingerprint.
     pub correction_checksum: u64,
     pub target_partitions: usize,
@@ -59,6 +63,8 @@ pub struct NativeCorrectionStats {
     pub assembly_window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector_profile: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub independently_sketched_assembly_reads: usize,
     #[serde(skip_serializing_if = "is_zero")]
@@ -108,19 +114,25 @@ impl GraphSketchSource for NativeCorrectedReads {
         let mut r = BufReader::new(File::open(self.path())?);
         let mut magic = [0; 8];
         r.read_exact(&mut magic)?;
-        let windowed = &magic == WINDOWED_MAGIC;
-        ensure!(&magic == MAGIC || windowed, "invalid corrected-read stream");
+        let segmented = &magic == WINDOWED_MAGIC
+            || &magic == UNIVERSAL_MAGIC
+            || &magic == MURMUR3_V1_MAGIC
+            || &magic == MURMUR3_MAGIC;
+        ensure!(
+            &magic == MAGIC || segmented,
+            "invalid corrected-read stream"
+        );
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         for _ in 0..self.count {
             let read_id = usize::try_from(read_u64(&mut r)?)?;
-            let segment_count = if windowed {
+            let segment_count = if segmented {
                 read_u32(&mut r)? as usize
             } else {
                 1
             };
             let mut size = segment_count
-                .checked_mul(if windowed {
+                .checked_mul(if segmented {
                     std::mem::size_of::<Vec<u64>>() + 4
                 } else {
                     0
@@ -223,7 +235,7 @@ impl NativeMinimizerRead {
     }
 
     fn reverse_for_sketch(&self, sketch: SketchConfig) -> Self {
-        if sketch.window_size.is_none() {
+        if !sketch.is_segmented_profile() {
             return self.reverse();
         }
         Self {
@@ -776,9 +788,9 @@ fn raw_minimizers_with_segments(
             let start = anchor.start as usize;
             read.tokens.push(anchor.token);
             read.positions.push(anchor.start);
-            read.directions.push(if sketch.window_size.is_some() {
+            read.directions.push(if sketch.is_simd_profile() {
                 let (token, reverse) = windowed_token_direction(&sequence[start..start + sketch.k])
-                    .expect("windowed selector emits only canonical DNA k-mers");
+                    .expect("SIMD selector emits only canonical DNA k-mers");
                 debug_assert_eq!(token, anchor.token);
                 reverse
             } else {
@@ -804,8 +816,8 @@ struct DenseStore {
     path: TempPath,
     offsets: Vec<u64>,
     token_bytes: u8,
-    /// Independently selected assembly-window records. Windowed minimizer
-    /// positions are not nested between different window sizes.
+    /// Independently selected assembly-density records. Modern profiles do not
+    /// pass through the historical u32-token projection below.
     low: Option<Box<DenseStore>>,
     /// Only disconnected reads allocate boundary metadata.
     segment_ends: HashMap<usize, Vec<usize>>,
@@ -1196,7 +1208,7 @@ fn gcc_sort_counts(values: &mut [(u64, u32)]) {
 }
 
 fn dense_token_bytes(sketch: SketchConfig) -> u8 {
-    if sketch.window_size.is_none() || sketch.k <= 16 {
+    if !sketch.is_segmented_profile() || sketch.k <= 16 {
         4
     } else {
         8
@@ -1204,8 +1216,8 @@ fn dense_token_bytes(sketch: SketchConfig) -> u8 {
 }
 
 /// Read original DNA/qualities once per bounded batch and independently run
-/// the two window profiles. A larger minimizer window is not a subsequence of
-/// the smaller window: no hash-based projection is used in the windowed path.
+/// both profiles. Window positions need independent selection; universal
+/// density profiles retain their full-width token and coordinate semantics.
 fn dense_store_profiles(
     store: &ReadStore,
     high: SketchConfig,
@@ -1433,7 +1445,7 @@ fn corrected_one(
 ) -> Result<(NativeMinimizerRead, usize)> {
     let low = dense.low_read(reference, sketch.density)?;
     let fallback = || {
-        if sketch.window_size.is_some() {
+        if sketch.is_segmented_profile() {
             low.clone()
         } else {
             reference.clone()
@@ -1529,13 +1541,21 @@ pub fn correct_mreads(
             window,
             high.window_size.expect("windowed")
         );
+    } else if sketch.is_universal() {
+        log::debug!(
+            "Universal ONT correction: profile={}, assembly k={} / density={}, overlap density={}; independent selections",
+            sketch.profile_id(),
+            sketch.k,
+            sketch.density,
+            high.density
+        );
     }
     let config = &resolved;
     let excluded = excluded_minimizers(store, high, config.batch_bases)?;
     let dense = dense_store_profiles(
         store,
         high,
-        sketch.window_size.map(|_| sketch),
+        sketch.is_segmented_profile().then_some(sketch),
         &excluded,
         scratch,
         config.batch_bases,
@@ -1545,7 +1565,8 @@ pub fn correct_mreads(
         excluded_repetitive_tokens: excluded.into_iter().collect(),
         assembly_window: sketch.window_size,
         overlap_window: high.window_size,
-        independently_sketched_assembly_reads: if sketch.window_size.is_some() {
+        selector_profile: sketch.is_murmur3().then(|| sketch.profile_id().to_owned()),
+        independently_sketched_assembly_reads: if sketch.is_segmented_profile() {
             store.len()
         } else {
             0
@@ -1567,6 +1588,10 @@ pub fn correct_mreads(
         let mut writer = BufWriter::new(out.as_file_mut());
         writer.write_all(if sketch.window_size.is_some() {
             WINDOWED_MAGIC
+        } else if sketch.is_nt_hash_universal() {
+            UNIVERSAL_MAGIC
+        } else if sketch.is_murmur3() {
+            MURMUR3_MAGIC
         } else {
             MAGIC
         })?;
@@ -1599,7 +1624,7 @@ pub fn correct_mreads(
                     } else {
                         let (corrected, accepted) =
                             corrected_one(&reference, ids, &dense, sketch, config)?;
-                        let tokens = if sketch.window_size.is_some() {
+                        let tokens = if sketch.is_segmented_profile() {
                             corrected.tokens
                         } else {
                             corrected.legacy_low(sketch.density).tokens
@@ -1647,17 +1672,17 @@ pub fn correct_mreads(
                 stats.corrected_reads += usize::from(changed);
                 stats.disconnected_segment_fallback_reads += usize::from(split_fallback);
                 // Legacy framing is kept for its fixture/oracle profile.
-                // Windowed records carry explicit independent segment counts.
+                // Segmented records carry explicit independent segment counts.
                 if eligible {
                     writer.write_all(&(id as u64).to_le_bytes())?;
-                    if sketch.window_size.is_some() {
+                    if sketch.is_segmented_profile() {
                         writer.write_all(&u32::try_from(segments.len())?.to_le_bytes())?;
                     }
                     for tokens in &segments {
                         writer.write_all(&u32::try_from(tokens.len())?.to_le_bytes())?;
                         for token in tokens {
                             writer.write_all(&token.to_le_bytes())?;
-                            let product = if sketch.window_size.is_some() {
+                            let product = if sketch.is_segmented_profile() {
                                 (id as u64).wrapping_mul(*token)
                             } else {
                                 u64::from((id as u32).wrapping_mul(*token as u32))
@@ -1689,9 +1714,16 @@ pub fn correct_mreads(
                     dense.low_read(read, sketch.density)?
                 };
                 let disconnected_segments = dense.disconnected_low_segments(&low);
-                let size = low
-                    .tokens
-                    .len()
+                // These Murmur targets have no recruitment keys, but their
+                // sparse fallback is decoded and retained by the correction
+                // batch. Its tokens are a subset of the dense Murmur tokens,
+                // so account for that payload without another sparse read.
+                let budget_tokens = if sketch.is_murmur3() && *complex && !disconnected {
+                    read.tokens.len()
+                } else {
+                    low.tokens.len()
+                };
+                let size = budget_tokens
                     .saturating_mul(config.depth.saturating_mul(16).saturating_add(128))
                     .saturating_add(256);
                 ensure!(
@@ -1713,7 +1745,12 @@ pub fn correct_mreads(
                         low.positions
                     },
                     disconnected_segments,
-                    source_excluded: sketch.window_size.is_some() && *complex && !disconnected,
+                    // Native read selection removes low-complexity recruitment
+                    // keys, but correction re-extracts the original DNA and
+                    // writes its sparse fallback when no donors were found.
+                    // Keep the earlier NtHash/window exclusion policy separate
+                    // from Murmur's native-compatible correction semantics.
+                    source_excluded: sketch.is_simd_profile() && *complex && !disconnected,
                 });
             }
             Ok(())

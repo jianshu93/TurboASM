@@ -139,8 +139,10 @@ pub(super) fn poa(
     adaptive: bool,
     full_band: usize,
 ) -> crate::poa::Result<Vec<AlignedBase>> {
-    let full = || crate::poa::align::poa(params, graph, begin, end, query, adaptive, full_band);
-    // The certificate preserves the old full-matrix result. Both polishing
+    let full = || {
+        crate::poa::align::poa_native_linear(params, graph, begin, end, query, adaptive, full_band)
+    };
+    // The certificate preserves the native-policy full-matrix result. Both polishing
     // callers request query.len()+nodes.len(); keep arbitrary narrower public
     // requests on the original path instead of changing their semantics.
     let Some(full_matrix_band) = query.len().checked_add(graph.nodes.len()) else {
@@ -158,8 +160,9 @@ pub(super) fn poa(
     let mut banded = params.clone();
     banded.f = usize::MAX; // no query-length-dependent increment
     let initial = 24usize;
-    let candidate = match crate::poa::align::poa(&banded, graph, begin, end, query, false, initial)
-    {
+    let candidate = match crate::poa::align::poa_native_linear(
+        &banded, graph, begin, end, query, false, initial,
+    ) {
         Ok(path) => path,
         Err(_) => return full(),
     };
@@ -192,5 +195,6 @@ pub(super) fn poa(
     if required >= full_matrix_band / 2 {
         return full();
     }
-    crate::poa::align::poa(&banded, graph, begin, end, query, false, required).or_else(|_| full())
+    crate::poa::align::poa_native_linear(&banded, graph, begin, end, query, false, required)
+        .or_else(|_| full())
 }

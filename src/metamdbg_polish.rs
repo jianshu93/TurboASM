@@ -109,6 +109,164 @@ fn window_hash(sequence: &[u8], quality: &[u8]) -> u64 {
         .sum()
 }
 
+/// Match the pinned GCC/libstdc++ std::sort order, including equal donor keys.
+/// The native additive hash can collide for distinct DNA. Retaining stable tie
+/// order then changes the incremental POA even with identical alignment scores.
+/// Cache keys once and permute the bodies without cloning sequence/quality.
+/// These small panels are bounded to 99 donors in the assembly pipeline.
+fn sort_native_donors<T>(values: &mut [T], key: impl Fn(&T) -> (usize, u64)) {
+    let mut keys: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let (start, hash) = key(value);
+            (start, hash, index)
+        })
+        .collect();
+    gcc_sort_polish_keys(&mut keys);
+    // Convert sorted-position -> original-position into its inverse, then
+    // apply disjoint permutation cycles with only swaps of the donor bodies.
+    // Sorting is finished, so reuse the cached start field for destinations.
+    // Original positions remain intact in .2 throughout inverse construction.
+    for target in 0..keys.len() {
+        let source = keys[target].2;
+        keys[source].0 = target;
+    }
+    for source in 0..values.len() {
+        while keys[source].0 != source {
+            let target = keys[source].0;
+            values.swap(source, target);
+            let destination = keys[target].0;
+            keys[target].0 = keys[source].0;
+            keys[source].0 = destination;
+        }
+    }
+}
+
+// Median-of-three introsort, the 16-element insertion threshold and heap
+// fallback reproduce libstdc++'s order rather than Rust's unspecified unstable
+// order. The third tuple element tracks identity and never participates in cmp.
+fn gcc_sort_polish_keys(values: &mut [(usize, u64, usize)]) {
+    fn less(a: (usize, u64, usize), b: (usize, u64, usize)) -> bool {
+        (a.0, a.1) < (b.0, b.1)
+    }
+    fn push_heap(
+        a: &mut [(usize, u64, usize)],
+        mut hole: usize,
+        top: usize,
+        value: (usize, u64, usize),
+    ) {
+        while hole > top {
+            let parent = (hole - 1) / 2;
+            if !less(a[parent], value) {
+                break;
+            }
+            a[hole] = a[parent];
+            hole = parent;
+        }
+        a[hole] = value;
+    }
+    fn adjust_heap(
+        a: &mut [(usize, u64, usize)],
+        mut hole: usize,
+        len: usize,
+        value: (usize, u64, usize),
+    ) {
+        let top = hole;
+        let mut child = hole;
+        while child < (len - 1) / 2 {
+            child = 2 * (child + 1);
+            if less(a[child], a[child - 1]) {
+                child -= 1;
+            }
+            a[hole] = a[child];
+            hole = child;
+        }
+        if len.is_multiple_of(2) && child == (len - 2) / 2 {
+            child = 2 * (child + 1);
+            a[hole] = a[child - 1];
+            hole = child - 1;
+        }
+        push_heap(a, hole, top, value);
+    }
+    fn heap_sort(a: &mut [(usize, u64, usize)]) {
+        if a.len() < 2 {
+            return;
+        }
+        for parent in (0..=(a.len() - 2) / 2).rev() {
+            adjust_heap(a, parent, a.len(), a[parent]);
+        }
+        for last in (1..a.len()).rev() {
+            let value = a[last];
+            a[last] = a[0];
+            adjust_heap(a, 0, last, value);
+        }
+    }
+    fn introsort(a: &mut [(usize, u64, usize)], first: usize, mut last: usize, mut depth: usize) {
+        while last - first > 16 {
+            if depth == 0 {
+                heap_sort(&mut a[first..last]);
+                return;
+            }
+            depth -= 1;
+            let x = first + 1;
+            let y = first + (last - first) / 2;
+            let z = last - 1;
+            let median = if less(a[x], a[y]) {
+                if less(a[y], a[z]) {
+                    y
+                } else if less(a[x], a[z]) {
+                    z
+                } else {
+                    x
+                }
+            } else if less(a[x], a[z]) {
+                x
+            } else if less(a[y], a[z]) {
+                z
+            } else {
+                y
+            };
+            a.swap(first, median);
+            let pivot = a[first];
+            let mut left = first + 1;
+            let mut right = last;
+            let cut = loop {
+                while less(a[left], pivot) {
+                    left += 1;
+                }
+                right -= 1;
+                while less(pivot, a[right]) {
+                    right -= 1;
+                }
+                if left >= right {
+                    break left;
+                }
+                a.swap(left, right);
+                left += 1;
+            };
+            introsort(a, cut, last, depth);
+            last = cut;
+        }
+    }
+    if values.is_empty() {
+        return;
+    }
+    let depth = 2 * (usize::BITS - values.len().leading_zeros() - 1) as usize;
+    introsort(values, 0, values.len(), depth);
+    // Guarded insertion gives the same ordering as the native final16-element
+    // insertion plus sentinel-protected unguarded insertion on the remainder.
+    for i in 1..values.len() {
+        let value = values[i];
+        let mut j = i;
+        while j > 0 && less(value, values[j - 1]) {
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        values[j] = value;
+    }
+}
+
 fn parameters() -> Params {
     let mut p = Params {
         match_score: 3,
@@ -542,14 +700,12 @@ pub fn polish_window(backbone: &[u8], donors: &mut [Window], last: bool) -> Resu
     if donors.len() < 2 {
         return Ok(backbone.to_vec());
     }
-    // The quality-weighted hash scans the complete donor. Cache each key once;
-    // this stable sort retains the source tie order for identical keys.
-    donors.sort_by_cached_key(|w| (w.start, w.hash()));
+    sort_native_donors(donors, |w| (w.start, w.hash()));
     polish_ordered_window(backbone, donors, last)
 }
 
-// Both callers retain the original stable (start, hash) order. Keeping the
-// consensus kernel separate lets recruited donors reuse their immutable keys.
+// Both callers use the same native (start, hash) sort, including equal keys.
+// Keeping the kernel separate lets recruited donors reuse immutable keys.
 fn polish_ordered_window(backbone: &[u8], donors: &[Window], last: bool) -> Result<Vec<u8>> {
     if donors.len() < 2 {
         return Ok(backbone.to_vec());
@@ -603,10 +759,15 @@ fn mapping_score(m: &Mapping, read_length: usize) -> f32 {
         * (m.matches as f64 / mappable_length(m, read_length).max(1) as f64) as f32
 }
 fn overlaps_query(a: &Mapping, b: &Mapping) -> bool {
+    // Native Alignment endpoints are u32. Its subtraction also makes disjoint
+    // query fragments compete during polishing arbitration. Preserve that
+    // defined unsigned behavior; signed subtraction admits extra donors.
     (a.query_start >= b.query_start && a.query_end <= b.query_end)
         || (a.query_start <= b.query_start && a.query_end >= b.query_end)
-        || (a.query_start >= b.query_start && b.query_end as i64 - a.query_start as i64 > 500)
-        || (a.query_end <= b.query_end && a.query_end as i64 - b.query_start as i64 > 500)
+        || (a.query_start >= b.query_start
+            && (b.query_end as u32).wrapping_sub(a.query_start as u32) > 500)
+        || (a.query_end <= b.query_end
+            && (a.query_end as u32).wrapping_sub(b.query_start as u32) > 500)
 }
 /// Native forward-only maximal-mapping and overlapping-query arbitration.
 pub fn select_mappings(mappings: Vec<Mapping>, read_length: usize) -> Vec<Mapping> {
@@ -984,8 +1145,7 @@ fn polish_ranked_window(
     store: &ReadStore,
     read_cache: &DonorReadCache,
 ) -> Result<(Vec<Window>, Vec<u8>)> {
-    // Stable sorting preserves stream order when both keys are identical.
-    ranked.sort_by_key(|w| (w.start, w.hash));
+    sort_native_donors(&mut ranked, |w| (w.start, w.hash));
     let donors: Vec<_> = ranked
         .into_iter()
         .map(|window| window.materialize(store, read_cache))
@@ -1340,4 +1500,123 @@ where
     pieces.retain(|p| !p.contig.sequence.is_empty());
     stats.output_bases = pieces.iter().map(|p| p.contig.sequence.len()).sum();
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nucleotide_consensus_matches_pinned_native_spoa() {
+        // These panels failed with minipoa's support-weighted traceback. Expected
+        // sequences come from the pinned C++ SPOA, not another Rust implementation.
+        // Include partial spans, empty/variable qualities, repetitive DNA, both
+        // trimming policies, short ties padded to normal 500bp windows and >16
+        // donor panels with deliberately equal (start, hash) keys.
+        let text = include_str!("testdata/native_spoa_panels.txt");
+        let data = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut input = data.split_whitespace();
+        let mut cases = 0;
+        while let Some(name) = input.next() {
+            let backbone = input.next().unwrap().as_bytes();
+            let count: usize = input.next().unwrap().parse().unwrap();
+            let last = input.next().unwrap() == "1";
+            let expected = input.next().unwrap().as_bytes();
+            let mut donors = Vec::new();
+            for _ in 0..count {
+                let start = input.next().unwrap().parse().unwrap();
+                let end = input.next().unwrap().parse().unwrap();
+                let sequence = input.next().unwrap().as_bytes().to_vec();
+                let quality = match input.next().unwrap() {
+                    "-" => Vec::new(),
+                    value => value.as_bytes().to_vec(),
+                };
+                donors.push(Window {
+                    start,
+                    end,
+                    sequence,
+                    quality,
+                    score: 1.0,
+                });
+            }
+            assert_eq!(
+                polish_window(backbone, &mut donors, last).unwrap(),
+                expected,
+                "{name}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 15);
+    }
+
+    #[test]
+    fn polishing_mapping_arbitration_matches_native_unsigned_intervals() {
+        use crate::mapper::{Aligner, Preset, Strand};
+        use super::select_mappings;
+
+        // Obtain a valid non-exhaustive Mapping, then replay the query intervals
+        // from the two real ONT reads whose extra donors exposed the mismatch.
+        let mut seed = 17391u64;
+        let dna: Vec<_> = (0..1000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                b"ACGT"[(seed >> 24) as usize & 3]
+            })
+            .collect();
+        let mapper = Aligner::builder(Preset::MapOnt)
+            .cigar(false)
+            .from_borrowed_seqs(&[("template", dna.as_slice())])
+            .unwrap();
+        let base = mapper
+            .map_seq("", &dna)
+            .mappings
+            .into_iter()
+            .find(|m| m.strand == Strand::Forward)
+            .unwrap();
+        let mapping = |target, start, end, matches| {
+            let mut m = base.clone();
+            m.target_id = target;
+            m.query_start = start;
+            m.query_end = end;
+            m.target_start = 0;
+            m.target_end = end - start;
+            m.target_len = end - start;
+            m.matches = matches;
+            m
+        };
+        for (first, second, owner) in [
+            (
+                mapping(124, 9, 11130, 10629),
+                mapping(87, 11692, 13729, 1899),
+                124,
+            ),
+            (
+                mapping(86, 2287, 13040, 8424),
+                mapping(87, 13935, 14506, 543),
+                86,
+            ),
+        ] {
+            for input in [
+                vec![first.clone(), second.clone()],
+                vec![second.clone(), first.clone()],
+            ] {
+                let selected = select_mappings(input, 15000);
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].target_id, owner);
+            }
+        }
+        // The strict 500-base allowance is unchanged for genuinely overlapping
+        // intervals; only the native unsigned disjoint-fragment behavior differs.
+        let selected = select_mappings(
+            vec![mapping(0, 0, 600, 550), mapping(1, 100, 700, 540)],
+            1000,
+        );
+        assert_eq!(selected.len(), 2);
+    }
 }

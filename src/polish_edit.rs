@@ -1,8 +1,6 @@
-//! Unit-edit donor alignment with checkpointed traceback for large matrices.
+//! Native Edlib donor alignment with bounded Myers traceback.
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
-
-const TRACE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 fn reserve<T>(v: &mut Vec<T>, n: usize, what: &str) -> Result<()> {
     v.try_reserve_exact(n)
@@ -39,28 +37,6 @@ fn push(cigar: &mut Vec<(usize, u8)>, n: usize, op: u8) -> Result<()> {
     Ok(())
 }
 
-fn parse_cigar(text: &str) -> Result<Vec<(usize, u8)>> {
-    let mut n = 0usize;
-    let mut cigar = Vec::new();
-    for b in text.bytes() {
-        if b.is_ascii_digit() {
-            n = n
-                .checked_mul(10)
-                .and_then(|n| n.checked_add((b - b'0') as usize))
-                .context("edit CIGAR overflow")?;
-        } else {
-            ensure!(
-                n > 0 && b"MID=X".contains(&b),
-                "invalid edit-alignment CIGAR"
-            );
-            push(&mut cigar, n, b)?;
-            n = 0;
-        }
-    }
-    ensure!(n == 0, "incomplete edit-alignment CIGAR");
-    Ok(cigar)
-}
-
 fn check_dimensions(q: usize, t: usize) -> Result<()> {
     ensure!(
         q.checked_add(t)
@@ -69,24 +45,6 @@ fn check_dimensions(q: usize, t: usize) -> Result<()> {
         "edit-alignment inputs exceed supported score dimensions"
     );
     Ok(())
-}
-
-// Conservative across the supported 16-, 32- and 64-byte SIMD kernels.
-fn trace_bytes(q: usize, t: usize, band: usize) -> Option<usize> {
-    let diagonals = q.checked_add(t)?.checked_sub(1)?;
-    let columns = q
-        .min(t)
-        .min(band.checked_add(1)?)
-        .div_ceil(64)
-        .checked_add(1)?;
-    let trace = diagonals.checked_mul(columns.checked_mul(64)?.checked_add(8)?)?;
-    let rolling = t
-        .div_ceil(64)
-        .checked_add(1)?
-        .checked_mul(64)?
-        .checked_mul(6)?
-        .checked_add(q.div_ceil(64).checked_add(1)?.checked_mul(64)?)?;
-    trace.checked_add(rolling)?.checked_add(126)
 }
 
 pub(super) fn align(qraw: &[u8], traw: &[u8]) -> Result<Vec<(usize, u8)>> {
@@ -100,53 +58,115 @@ pub(super) fn align(qraw: &[u8], traw: &[u8]) -> Result<Vec<(usize, u8)>> {
         return Ok(vec![(qraw.len(), b'I')]);
     }
     check_dimensions(qraw.len(), traw.len())?;
-    // Different ambiguity symbols exactly reproduce the legacy N/N penalty.
+    // Source DNA is normalized to A/C/G/T/N. Native Edlib uses literal
+    // equality, including N/N; mapper substitution penalties do not apply.
     let q = encode(qraw, 4)?;
-    let mut t = encode(traw, 5)?;
+    let t = encode(traw, 4)?;
     let distance = rust_edlib::distance(&q, &t).context("global edit distance")?;
-    if distance == 0 {
-        return Ok(vec![(q.len(), b'M')]);
+    let mut cigar = Vec::new();
+    native_cigar(&q, &t, distance, &mut cigar)?;
+    Ok(cigar)
+}
+
+// The native 1 MiB switch is part of its observable tie policy: a different
+// Hirschberg division can place equally optimal gaps at different bases.
+fn native_trace_fits(query: usize, target: usize) -> bool {
+    query
+        .div_ceil(64)
+        .checked_mul(20)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_mul(target))
+        .is_some_and(|n| n < 1024 * 1024)
+}
+
+fn native_cigar(
+    query: &[u8],
+    target: &[u8],
+    exact: usize,
+    cigar: &mut Vec<(usize, u8)>,
+) -> Result<()> {
+    if query.is_empty() {
+        return push(cigar, target.len(), b'D');
     }
-    let band = distance.checked_add(1).context("edit band overflow")?;
-    let full = band >= q.len().max(t.len());
-    let simd = cfg!(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    )) && !*crate::mapper::align::env_flags::FORCE_SCALAR;
-    let effective_band = if full { q.len().max(t.len()) } else { band };
-    if simd
-        && trace_bytes(q.len(), t.len(), effective_band).is_some_and(|n| n <= TRACE_BUDGET_BYTES)
-    {
-        for b in &mut t {
-            if *b == 5 {
-                *b = 4;
+    if target.is_empty() {
+        return push(cigar, query.len(), b'I');
+    }
+    if exact == 0 {
+        return push(cigar, query.len(), b'M');
+    }
+    if target.len() == 1 || native_trace_fits(query.len(), target.len()) {
+        for (length, op) in checkpoint_cigar(query, target, exact)? {
+            push(cigar, length, op)?;
+        }
+        return Ok(());
+    }
+    let middle = target.len() / 2;
+    // Split columns are dropped before either recursive child is entered.
+    let (row, left_score) = native_split(query, target, exact, middle)?;
+    native_cigar(&query[..row], &target[..middle], left_score, cigar)?;
+    native_cigar(&query[row..], &target[middle..], exact - left_score, cigar)
+}
+
+fn split_column(
+    query: &[u8],
+    target: &[u8],
+    exact: usize,
+    columns: usize,
+    reverse: bool,
+) -> Result<(usize, usize, Vec<Block>)> {
+    let profile = Profile::oriented(query, reverse)?;
+    let mut blocks = Vec::new();
+    reserve(&mut blocks, profile.count, "edit split column")?;
+    blocks.extend((0..profile.count).map(|b| Block {
+        p: u64::MAX,
+        m: 0,
+        score: ((b + 1) * 64) as i32,
+    }));
+    let mut first = 0;
+    let initial =
+        exact.min(((exact as i64 + query.len() as i64 - target.len() as i64) / 2) as usize);
+    let mut end = profile.count.min((initial + 1).div_ceil(64));
+    for column in 0..columns {
+        let symbol = target[if reverse {
+            target.len() - 1 - column
+        } else {
+            column
+        }];
+        step(
+            &mut blocks,
+            &mut first,
+            &mut end,
+            profile.row(symbol),
+            column,
+            query.len(),
+            target.len(),
+            exact,
+        )?;
+    }
+    Ok((first, end, blocks))
+}
+
+fn native_split(
+    query: &[u8],
+    target: &[u8],
+    exact: usize,
+    middle: usize,
+) -> Result<(usize, usize)> {
+    let (lf, le, left) = split_column(query, target, exact, middle, false)?;
+    let (rf, re, right) = split_column(query, target, exact, target.len() - middle, true)?;
+    // Edlib tests interior rows in increasing order, then the top and bottom
+    // boundary. Preserve that order without constructing a full score matrix.
+    for row in (1..query.len()).chain([0, query.len()]) {
+        if let (Some(a), Some(b)) = (
+            band_score_at(&left[lf..le], lf, row, middle),
+            band_score_at(&right[rf..re], rf, query.len() - row, target.len() - middle),
+        ) {
+            if a >= 0 && b >= 0 && a as usize + b as usize == exact {
+                return Ok((row, a as usize));
             }
         }
-        let scoring = crate::mapper::api::DpScoring {
-            match_score: 0,
-            mismatch: 1,
-            gap_open: 0,
-            gap_extend: 1,
-            gap_open2: 0,
-            gap_extend2: 0,
-        };
-        let a =
-            crate::mapper::api::dp_global(&q, &t, &scoring, if full { -1 } else { band as i32 });
-        if a.query_end == q.len()
-            && a.target_end == t.len()
-            && a.score.unsigned_abs() as usize == distance
-        {
-            return parse_cigar(&a.cigar);
-        }
-        for b in &mut t {
-            if *b == 4 {
-                *b = 5;
-            }
-        }
-        log::debug!("Using checkpoint traceback after an uncertified SIMD edit alignment");
     }
-    checkpoint_cigar(&q, &t, distance, !simd)
+    anyhow::bail!("native edit split has no optimal crossing")
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +207,9 @@ struct Profile {
 }
 impl Profile {
     fn new(query: &[u8]) -> Result<Self> {
+        Self::oriented(query, false)
+    }
+    fn oriented(query: &[u8], reverse: bool) -> Result<Self> {
         let count = query.len().div_ceil(64);
         let mut index = [0; 256];
         let mut rows = 1usize;
@@ -200,7 +223,8 @@ impl Profile {
         let mut words = Vec::new();
         reserve(&mut words, word_count, "edit equality profile")?;
         words.resize(word_count, 0u64);
-        for (i, &symbol) in query.iter().enumerate() {
+        for i in 0..query.len() {
+            let symbol = query[if reverse { query.len() - 1 - i } else { i }];
             words[index[symbol as usize] * count + i / 64] |= 1 << (i % 64);
         }
         // Last-block padding matches every target byte, as in Edlib's band proof.
@@ -344,14 +368,8 @@ fn save_band(
 }
 
 /// Save active Myers bands periodically, then recompute one tile at a time.
-/// Every retained optimal predecessor uses the legacy local M>D>I policy;
-/// scalar dispatch instead uses M>I>D. No Hirschberg split ties are involved.
-fn checkpoint_cigar(
-    query: &[u8],
-    target: &[u8],
-    exact: usize,
-    prefer_insert: bool,
-) -> Result<Vec<(usize, u8)>> {
+/// Leaf traceback follows native Edlib's insertion, deletion, diagonal order.
+fn checkpoint_cigar(query: &[u8], target: &[u8], exact: usize) -> Result<Vec<(usize, u8)>> {
     check_dimensions(query.len(), target.len())?;
     ensure!(
         !query.is_empty() && !target.is_empty(),
@@ -459,12 +477,7 @@ fn checkpoint_cigar(
             let diagonal = band_score_at(previous_words, previous.first, i - 1, j - 1);
             let above = band_score_at(current_words, current.first, i - 1, j);
             let cost = i32::from(query[i - 1] != target[j - 1]);
-            if let Some(diagonal) = diagonal.filter(|d| d + cost == score) {
-                push(&mut cigar, 1, b'M')?;
-                i -= 1;
-                j -= 1;
-                score = diagonal;
-            } else if prefer_insert && above.is_some_and(|a| a + 1 == score) {
+            if above.is_some_and(|a| a + 1 == score) {
                 push(&mut cigar, 1, b'I')?;
                 i -= 1;
                 score -= 1;
@@ -475,13 +488,13 @@ fn checkpoint_cigar(
                 j -= 1;
                 score -= 1;
             } else {
-                ensure!(
-                    above.is_some_and(|a| a + 1 == score),
-                    "no optimal edit traceback predecessor"
-                );
-                push(&mut cigar, 1, b'I')?;
+                let diagonal = diagonal
+                    .filter(|d| d + cost == score)
+                    .context("no optimal edit traceback predecessor")?;
+                push(&mut cigar, 1, b'M')?;
                 i -= 1;
-                score -= 1;
+                j -= 1;
+                score = diagonal;
             }
         }
     }
@@ -493,4 +506,42 @@ fn checkpoint_cigar(
     push(&mut cigar, j, b'D')?;
     cigar.reverse();
     Ok(cigar)
+}
+
+#[cfg(test)]
+mod tests {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        query: String,
+        target: String,
+        cigar: String,
+    }
+
+    #[test]
+    fn donor_span_traceback_matches_pinned_native_edlib() {
+        // Expected CIGARs come from metaMDBG's actual bundled Edlib. The real
+        // read18686 witness changes a 465-base native donor into 463 bases under
+        // the former mapper traceback. Five cases also catch recursion-threshold
+        // differences in the public rust-edlib Path API.
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("testdata/native_edlib_spans.json")).unwrap();
+        assert_eq!(cases.len(), 12);
+        for case in cases {
+            let runs = super::align(case.query.as_bytes(), case.target.as_bytes()).unwrap();
+            let cigar: String = runs
+                .iter()
+                .map(|(n, op)| format!("{n}{}", *op as char))
+                .collect();
+            assert_eq!(cigar, case.cigar, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn empty_donor_spans_keep_complete_gap_operations() {
+        // Window collection skips empty spans. Keep the internal aligner's total
+        // gap path for these inputs; native's empty API case returns no PATH.
+        assert_eq!(super::align(b"", b"ACGT").unwrap(), vec![(4, b'D')]);
+        assert_eq!(super::align(b"ACGT", b"").unwrap(), vec![(4, b'I')]);
+    }
 }

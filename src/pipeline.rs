@@ -6,7 +6,7 @@ use crate::{
     metamdbg_finalize::{self, FinalizeConfig, FinalizeStats, UsedRead},
     metamdbg_graph_reads::NativeGraphReadStats,
     metamdbg_postprocess::{self, InitialRepeatData, PostprocessConfig, PostprocessStats},
-    minimizer::{SketchConfig, metamdbg_last_k, metamdbg_spacing},
+    minimizer::{DensitySelector, SketchConfig, metamdbg_last_k, metamdbg_spacing},
     overlap::{self, Overlap},
     store::{GraphSketchSource, InputStats, ReadStore, ReadStoreSnapshot},
     windowed_graph_reads::WindowedGraphReadStore,
@@ -50,9 +50,13 @@ pub struct AssemblyConfig {
     pub min_read_length: usize,
     pub min_contig_length: usize,
     pub minimizer_length: usize,
-    /// Nominal minimizer density used to derive an odd window (approximately 2/(w+1)).
+    /// Fraction of the canonical k-mer universe admitted for assembly.
     pub density: f64,
-    /// Window in consecutive k-mers; overrides density-derived window sizing.
+    /// Universal admission hash; old saved configurations are checked against
+    /// their persisted source-store selector before reuse.
+    #[serde(default = "default_minimizer_hash")]
+    pub minimizer_hash: DensitySelector,
+    /// Opt into the previous window selector; overrides universal sampling.
     #[serde(default)]
     pub minimizer_window: Option<usize>,
     /// Disable HiFi homopolymer compression (experimental profile override).
@@ -133,6 +137,8 @@ pub struct RunStats {
     pub graph_stat_units: String,
     pub status: String,
     pub config: AssemblyConfig,
+    /// Resolved scheme/hash configuration; persisted independently of CLI defaults.
+    pub minimizer_selector: SketchConfig,
     pub reads: usize,
     pub bases: u64,
     pub source_bases: u64,
@@ -168,19 +174,21 @@ pub struct RunStats {
     pub engines: HashMap<String, String>,
 }
 
+fn default_minimizer_hash() -> DensitySelector {
+    DensitySelector::Murmur3
+}
+
 pub fn sketch_config(c: &AssemblyConfig) -> SketchConfig {
-    let window = c
-        .minimizer_window
-        .unwrap_or_else(|| crate::minimizer::window_from_density(c.density).unwrap_or(0));
     SketchConfig {
         k: c.minimizer_length,
-        density: if window > 0 {
-            2.0 / (window as f64 + 1.0)
-        } else {
-            c.density
-        },
+        density: c.minimizer_window.map_or(c.density, |window| 2.0 / (window as f64 + 1.0)),
         homopolymer_compression: !c.no_hpc && !c.nanopore,
-        window_size: Some(window),
+        window_size: c.minimizer_window,
+        density_selector: if c.minimizer_window.is_some() {
+            DensitySelector::SimdNtHash
+        } else {
+            c.minimizer_hash
+        },
     }
 }
 
@@ -272,8 +280,8 @@ fn assemble_source(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<Run
         ensure!(
             c.correction_density.is_finite()
                 && c.correction_density > 0.0
-                && c.correction_density <= 0.5,
-            "--correction-density must be >0 and <=0.5 for windowed minimizers"
+                && c.correction_density <= if c.minimizer_window.is_some() { 0.5 } else { 1.0 },
+            "--correction-density must be in (0,1] (at most 0.5 in window mode)"
         );
     }
     ensure!(
@@ -352,10 +360,19 @@ fn validate_retained_graph_config(
     let saved: AssemblyConfig = load_json(&retained_dir.join("assembly_config.json"))?;
     let mut requested = serde_json::to_value(c)?;
     let mut original = serde_json::to_value(&saved)?;
-    // Density is merely a window-sizing hint when an explicit window is set.
-    for (value, config) in [(&mut requested, c), (&mut original, &saved)] {
-        value["density"] = serde_json::to_value(sketch_config(config).effective_density())?;
-        value["minimizer_window"] = serde_json::to_value(sketch_config(config).window_size)?;
+    // Historical defaults derived a window even when the CLI option was absent.
+    // The persisted selector is authoritative; never reinterpret old tokens
+    // using this binary's new universal-sampling default.
+    let requested_selector = sketch_config(c);
+    let original_selector = snapshot.sketch_config.unwrap_or_else(|| sketch_config(&saved));
+    for (value, selector) in [(&mut requested, requested_selector), (&mut original, original_selector)] {
+        value["density"] = serde_json::to_value(selector.effective_density())?;
+        value["minimizer_window"] = serde_json::to_value(selector.window_size)?;
+        value["minimizer_hash"] = serde_json::to_value(if selector.window_size.is_some() {
+            DensitySelector::SimdNtHash
+        } else {
+            selector.density_selector
+        })?;
     }
     for field in [
         "out_dir",
@@ -689,14 +706,37 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         rayon::current_num_threads()
     );
     let selector = sketch_config(c);
-    info!(
-        "Assembly minimizers: canonical SimdMinimizers, k={}, window={} k-mers ({} bases), nominal density={:.6}, homopolymer compression={}",
-        selector.k,
-        selector.window_size.expect("active window"),
-        selector.window_span().expect("validated span"),
-        selector.effective_density(),
-        selector.homopolymer_compression
-    );
+    if let Some(window) = selector.window_size {
+        info!(
+            "Assembly minimizers: canonical SIMD window selection, k={}, window={} k-mers ({} bases), nominal density={:.6}, homopolymer compression={}",
+            selector.k, window, selector.window_span().expect("validated span"),
+            selector.effective_density(), selector.homopolymer_compression
+        );
+    } else if selector.is_murmur3() {
+        info!(
+            "Assembly minimizers: native-compatible universal Murmur3 x64/128 (first 64 bits, seed 42), k={}, density={:.6}, homopolymer compression={}",
+            selector.k, selector.density, selector.homopolymer_compression
+        );
+    } else {
+        info!(
+            "Assembly minimizers: SIMD universal canonical ntHash32 (sum, rotate 7), k={}, density={:.6}, homopolymer compression={}",
+            selector.k, selector.density, selector.homopolymer_compression
+        );
+    }
+    write_json(&c.out_dir.join("minimizer_selector.json"), &serde_json::json!({
+        "profile": selector.profile_id(), "config": selector,
+        "assembly_coordinate_profile": if selector.is_simd_profile() {
+            "raw-dna-v1"
+        } else {
+            "native-hpc-run-v1"
+        },
+        "token_identity": "canonical packed ACTG word; hash is used only for admission",
+        "token_encoding": if selector.is_simd_profile() {
+            "little-endian ACTG"
+        } else {
+            "native big-endian ACTG"
+        }
+    }))?;
     let mut stage_seconds = HashMap::new();
     let mut time = Instant::now();
     let parent = c.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
@@ -714,7 +754,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
     };
     let (mut store, mut input) = match source {
         AssemblySource::Fastx => {
-            info!("Streaming original reads and windowed SIMD minimizer tokens/positions to disk");
+            info!("Streaming original reads and minimizer tokens/positions to disk");
             ReadStore::create_metamdbg(
                 &c.inputs,
                 c.min_read_length,
@@ -958,6 +998,7 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         .map(|path| (path.tokens.len(), path.circular, path.source_k))
         .collect();
     drop(graph.contigs);
+    release_completed_phase_memory();
     if c.keep_intermediates {
         write_json(
             &c.out_dir.join("prepared_minimizer_contigs.json"),
@@ -1060,6 +1101,9 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
                 .collect::<Vec<Result<_>>>())
         })?;
         drop(read_ids);
+        // Reconstruction has joined and its source cache is gone. Do not
+        // carry idle overlap DP buffers into the polishing index/window work.
+        release_completed_phase_memory();
         let outcomes: Vec<Result<_>> = reconstructed
             .into_par_iter()
             .map(|outcome| -> Result<CohortOutcome> {
@@ -1118,15 +1162,14 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
                 );
             }
         }
+        // Every cohort in the wave is joined and its DNA is now spooled.
+        release_completed_phase_memory();
     }
     // Recruitment orientations are the only remaining plan input. Release
     // partition and placement-index arrays before restoring completed DNA.
     let recruitments = std::mem::take(&mut plan.recruitments);
     drop(plan);
-    rayon::broadcast(|_| {
-        crate::mapper::align::dp::release_current_thread_scratch();
-        crate::poa::align::release_current_thread_scratch();
-    });
+    release_completed_phase_memory();
     // Stable sort preserves each target's original path-piece order, exactly
     // as restore_global_piece_order did before DNA was spooled.
     all_pieces.sort_by_key(|(piece, _)| piece.mapper_contig);
@@ -1402,10 +1445,10 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         })
         .unwrap_or(0);
     let mut stats=RunStats {
-        schema_version:4,version:env!("CARGO_PKG_VERSION").into(),
-        graph_method:"metaMDBG compacted-unitig/multiplex graph with canonical windowed SIMD minimizers".into(),
+        schema_version:7,version:env!("CARGO_PKG_VERSION").into(),
+        graph_method:format!("metaMDBG compacted-unitig/multiplex graph with {}", selector.profile_id()),
         graph_stat_units:"admitted_kminmers counts canonical keys; raw_unitigs counts physical nodes; raw_bidirected_links counts reverse-complement link pairs (self-complementary links once); selected_contigs counts selected unitigs before minimizer postprocessing".into(),
-        status:"complete".into(),config:c.clone(),reads:input.reads,bases:input.bases,source_bases:input.bases,
+        status:"complete".into(),config:c.clone(),minimizer_selector:selector,reads:input.reads,bases:input.bases,source_bases:input.bases,
         read_n50_native:input.read_n50,last_k,palindrome_purge_last_k:purge_last_k,
         read_correction,post_assembly_polish,filtered_reads:input.filtered_reads,filtered_bases:input.filtered_bases,
         sketch_minimizers:input.sketch_minimizers,graph_minimizers:graph.graph_minimizers,graph_reads:graph_read_stats,
@@ -1414,10 +1457,10 @@ fn assemble_inner(c: &AssemblyConfig, source: AssemblySource<'_>) -> Result<RunS
         alternate_contigs:labels.iter().filter(|l|l.class==ContigClass::Alternate).count(),
         duplicate_contigs:labels.iter().filter(|l|l.class==ContigClass::Duplicate).count(),primary_bases:total,n50,
         wall_seconds:begin.elapsed().as_secs_f64(),peak_rss_bytes:peak_rss_bytes(),
-        memory_strategy:"Streamed windowed SIMD sketches; disk hash partitions; resident compacted unitig graph; packed immutable source reads; partitioned reconstruction and polishing".into(),
+        memory_strategy:"Streamed universal/window sketches; disk hash partitions; resident compacted unitig graph; packed immutable source reads; partitioned reconstruction and polishing".into(),
         packed_read_bytes,read_index_bytes,intermediate_directory:c.keep_intermediates.then_some(scratch),stage_seconds,
         engines:HashMap::from([
-            ("sketch".into(),"SimdMinimizers 3.0 canonical ntHash window selection with super-window boundaries; packed k-mers and positions".into()),
+            ("sketch".into(),format!("{}; {}; canonical packed k-mer tokens and positions", selector.profile_id(), if selector.is_murmur3() { "fused rolling words and exact Murmur3 seed-42 integer admission" } else { "seq-hash 0.2.1 SIMD ntHash" })),
             ("graph".into(),"compact endpoints and exact packed keys; indexed unitig adjacency; metaMDBG 62951a74 graph/multiplex policies".into()),
             ("mapping".into(),overlap::ENGINE.into()),
             ("basespace_overlap_sketch".into(),"native k15/w10 no-HPC; SIMD word enumeration with native hash/window ranking".into()),
@@ -1730,4 +1773,13 @@ fn remap_fragment_links(
         }
     }
     result.into_iter().collect()
+}
+
+// Call only after all workers in an assembly phase have joined.
+fn release_completed_phase_memory() {
+    rayon::broadcast(|_| {
+        crate::mapper::align::dp::release_current_thread_scratch();
+        crate::poa::align::release_current_thread_scratch();
+    });
+    let _ = crate::allocator_relief::release_unused_allocator_pages();
 }

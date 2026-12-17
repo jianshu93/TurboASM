@@ -927,6 +927,7 @@ fn finalize_owned_impl(
     }
     let used: Vec<_> = unique.into_values().collect();
     release_idle_mapper_scratch();
+    let _ = crate::allocator_relief::release_unused_allocator_pages();
     let mask_started = std::time::Instant::now();
     let mask = native_masks(&contigs, config)?;
     log::info!(
@@ -935,6 +936,7 @@ fn finalize_owned_impl(
         mask.partitions
     );
     release_idle_mapper_scratch();
+    let _ = crate::allocator_relief::release_unused_allocator_pages();
     let mut original_dna = crate::sequence_spool::SequenceSpool::new(temporary_directory)?;
     let mut originals = Vec::with_capacity(contigs.len());
     let masks = &mask.bounds;
@@ -1008,6 +1010,7 @@ fn finalize_owned_impl(
         parts
     );
     release_idle_mapper_scratch();
+    let _ = crate::allocator_relief::release_unused_allocator_pages();
     stats.used_read_index_partitions = parts;
     let closing_started = std::time::Instant::now();
     let closing_peak = (config.circular_memory_mb == 0).then(crate::pipeline::peak_rss_bytes);

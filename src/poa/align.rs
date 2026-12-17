@@ -200,13 +200,86 @@ pub fn poa(
     adaptive: bool,
     band_b: usize,
 ) -> Result<Vec<AlignedBase>> {
-    let result = poa_inner(params, graph, beg_id, end_id, query, adaptive, band_b);
+    poa_with_traceback(
+        params,
+        graph,
+        beg_id,
+        end_id,
+        query,
+        adaptive,
+        band_b,
+        TracebackPolicy::Weighted,
+    )
+}
+
+/// Native SPOA's linear-gap traceback is needed only for nucleotide polishing.
+/// Keep minipoa's support-weighted policy for all other graph alignments.
+pub(crate) fn poa_native_linear(
+    params: &Params,
+    graph: &Graph,
+    beg_id: usize,
+    end_id: usize,
+    query: &[u8],
+    adaptive: bool,
+    band_b: usize,
+) -> Result<Vec<AlignedBase>> {
+    if params.gap_open != 0 {
+        return Err("native linear traceback requires zero gap opening cost".into());
+    }
+    poa_with_traceback(
+        params,
+        graph,
+        beg_id,
+        end_id,
+        query,
+        adaptive,
+        band_b,
+        TracebackPolicy::NativeLinear,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TracebackPolicy {
+    Weighted,
+    NativeLinear,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poa_with_traceback(
+    params: &Params,
+    graph: &Graph,
+    beg_id: usize,
+    end_id: usize,
+    query: &[u8],
+    adaptive: bool,
+    band_b: usize,
+    trace_policy: TracebackPolicy,
+) -> Result<Vec<AlignedBase>> {
+    let result = poa_inner(
+        params,
+        graph,
+        beg_id,
+        end_id,
+        query,
+        adaptive,
+        band_b,
+        trace_policy,
+    );
     if result.is_err() && params.f != 0 {
         // A user-selected narrow band must not produce an incomplete path. Retry
         // the exact matrix only when the band cannot reach a valid traceback.
         let mut full = params.clone();
         full.f = 0;
-        poa_inner(&full, graph, beg_id, end_id, query, false, band_b)
+        poa_inner(
+            &full,
+            graph,
+            beg_id,
+            end_id,
+            query,
+            false,
+            band_b,
+            trace_policy,
+        )
     } else {
         result
     }
@@ -607,11 +680,30 @@ fn poa_inner(
     query: &[u8],
     adaptive: bool,
     band_b: usize,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
     if i32_scores_safe(params, graph, beg_id, end_id, query.len()) {
-        poa_simd_i32(params, graph, beg_id, end_id, query, adaptive, band_b)
+        poa_simd_i32(
+            params,
+            graph,
+            beg_id,
+            end_id,
+            query,
+            adaptive,
+            band_b,
+            trace_policy,
+        )
     } else {
-        poa_scalar_i64(params, graph, beg_id, end_id, query, adaptive, band_b)
+        poa_scalar_i64(
+            params,
+            graph,
+            beg_id,
+            end_id,
+            query,
+            adaptive,
+            band_b,
+            trace_policy,
+        )
     }
 }
 
@@ -623,6 +715,7 @@ fn poa_simd_i32(
     query: &[u8],
     adaptive: bool,
     band_b: usize,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
     let mut arena = ArenaLease::take();
     poa_simd_arena(
@@ -634,6 +727,7 @@ fn poa_simd_i32(
         adaptive,
         band_b,
         &mut arena.0,
+        trace_policy,
     )
 }
 
@@ -682,14 +776,31 @@ fn poa_simd_arena(
     adaptive: bool,
     band_b: usize,
     arena: &mut Vec<i32>,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
     if params.gap_open == 0 {
         poa_simd_arena_kernel::<true>(
-            params, graph, beg_id, end_id, query, adaptive, band_b, arena,
+            params,
+            graph,
+            beg_id,
+            end_id,
+            query,
+            adaptive,
+            band_b,
+            arena,
+            trace_policy,
         )
     } else {
         poa_simd_arena_kernel::<false>(
-            params, graph, beg_id, end_id, query, adaptive, band_b, arena,
+            params,
+            graph,
+            beg_id,
+            end_id,
+            query,
+            adaptive,
+            band_b,
+            arena,
+            trace_policy,
         )
     }
 }
@@ -704,6 +815,7 @@ fn poa_simd_arena_kernel<const LINEAR: bool>(
     adaptive: bool,
     band_b: usize,
     arena: &mut Vec<i32>,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
     if beg_id >= graph.nodes.len() || end_id >= graph.nodes.len() {
         return Err("alignment anchor is not in graph".into());
@@ -1066,6 +1178,7 @@ fn poa_simd_arena_kernel<const LINEAR: bool>(
             &trace,
             i64::from(gap_open),
             i64::from(gap_ext),
+            trace_policy,
         )
     } else {
         traceback(
@@ -1079,6 +1192,7 @@ fn poa_simd_arena_kernel<const LINEAR: bool>(
             &matrix,
             i64::from(gap_open),
             i64::from(gap_ext),
+            trace_policy,
         )
     }
 }
@@ -1091,6 +1205,7 @@ fn poa_scalar_i64(
     query: &[u8],
     adaptive: bool,
     band_b: usize,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
     if beg_id >= graph.nodes.len() || end_id >= graph.nodes.len() {
         return Err("alignment anchor is not in graph".into());
@@ -1331,6 +1446,7 @@ fn poa_scalar_i64(
         rows.as_slice(),
         gap_open,
         gap_ext,
+        trace_policy,
     )
 }
 
@@ -1346,7 +1462,11 @@ fn traceback<M: TraceMatrix + ?Sized>(
     rows: &M,
     gap_open: i64,
     gap_ext: i64,
+    trace_policy: TracebackPolicy,
 ) -> Result<Vec<AlignedBase>> {
+    if matches!(trace_policy, TracebackPolicy::NativeLinear) {
+        return traceback_native_linear(params, graph, beg, n, seq, m, head, rows, gap_ext);
+    }
     let mut i = n - 1;
     let mut j = m - 1;
     let mut op = ALL;
@@ -1490,6 +1610,91 @@ fn traceback<M: TraceMatrix + ?Sized>(
     Ok(result)
 }
 
+/// SPOA's linear NW policy: first score-equal diagonal in edge order, then
+/// deletion in edge order, then insertion. Edge support affects consensus,
+/// never alignment ties. Source/sink sentinels contribute a constant score;
+/// the sink chooses the first terminal in topological order, as native NW does.
+#[allow(clippy::too_many_arguments)]
+fn traceback_native_linear<M: TraceMatrix + ?Sized>(
+    params: &Params,
+    graph: &Graph,
+    beg: usize,
+    n: usize,
+    seq: &[usize],
+    m: usize,
+    head: &[i64],
+    rows: &M,
+    gap: i64,
+) -> Result<Vec<AlignedBase>> {
+    let mut i = n - 1;
+    let mut j = m - 1;
+    let mut result = Vec::with_capacity(m);
+    while i > 0 || j > 0 {
+        if !rows.contains_at(i, j) || rows.m_at(i, j) <= rows.negative() / 2 {
+            return Err("native alignment traceback left active band".into());
+        }
+        let node = &graph.nodes[graph.rank[beg + i]];
+        let base = if i == n - 1 {
+            params.encode(b'N')
+        } else {
+            node.base
+        };
+        let score = i64::from(params.score(base, seq[j]));
+        let predecessor = |column: usize, penalty: i64| -> Option<usize> {
+            let mut chosen = None;
+            for &pred in &node.incoming {
+                let rank = graph.nodes[pred].rank;
+                if rank < beg || rank >= beg + i {
+                    continue;
+                }
+                let p = rank - beg;
+                if head[p] != NEG
+                    && rows.contains_at(p, column)
+                    && rows.m_at(i, j) == rows.m_at(p, column) + penalty
+                {
+                    if i != n - 1 {
+                        return Some(p);
+                    }
+                    chosen = Some(chosen.map_or(p, |old: usize| old.min(p)));
+                }
+            }
+            chosen
+        };
+        if j > 0
+            && let Some(p) = predecessor(j - 1, score)
+        {
+            push_diagonal(&mut result, graph, i, n, j, m, seq[j], node.id, base);
+            i = p;
+            j -= 1;
+        } else if let Some(p) = predecessor(j, gap) {
+            i = p;
+        } else if j > 0
+            && rows.contains_at(i, j - 1)
+            && rows.m_at(i, j) == rows.m_at(i, j - 1) + gap
+        {
+            result.push(AlignedBase {
+                node: None,
+                base: seq[j],
+                aligned: None,
+            });
+            j -= 1;
+        } else {
+            return Err(format!(
+                "native alignment traceback has no predecessor at graph row {i}, query column {j}"
+            ));
+        }
+    }
+    let start = graph.rank[beg];
+    result.push(AlignedBase {
+        node: Some(start),
+        base: graph.nodes[start].base,
+        aligned: None,
+    });
+    result.reverse();
+    result.pop();
+    Ok(result)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_diagonal(
     result: &mut Vec<AlignedBase>,
@@ -1521,5 +1726,49 @@ fn push_diagonal(
             base: query_base,
             aligned: Some(parent),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_poa_keeps_support_weighted_traceback() {
+        let mut params = Params {
+            gap_open: 0,
+            gap_ext: -4,
+            f: 0,
+            ..Params::default()
+        };
+        let mut graph = Graph::new(&params);
+        let first = graph.add_node(params.encode(b'A'));
+        let supported = graph.add_node(params.encode(b'A'));
+        let end = graph.add_node(params.encode(b'T'));
+        for (from, to) in [
+            (0, first),
+            (0, supported),
+            (first, end),
+            (supported, end),
+            (end, 1),
+        ] {
+            graph.add_edge(from, to);
+        }
+        // The first equally optimal incoming edge is deliberately less supported.
+        for _ in 0..9 {
+            graph.add_edge(supported, end);
+        }
+        graph.rank = vec![0, first, supported, end, 1];
+        for (rank, &id) in graph.rank.iter().enumerate() {
+            graph.nodes[id].rank = rank;
+        }
+        for seeded in [false, true] {
+            params.seeding = seeded;
+            let path = super::align(&params, &graph, b"AT").unwrap();
+            assert_eq!(
+                path.iter().filter_map(|item| item.node).collect::<Vec<_>>(),
+                vec![0, supported, end]
+            );
+        }
     }
 }
