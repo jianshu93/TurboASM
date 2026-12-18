@@ -9,6 +9,7 @@ use crate::{
     dedup::ContigRecord,
     read_validation::{ContigValidation, DepthBin, ValidationReport},
 };
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -105,7 +106,7 @@ impl Seed {
 /// breakpoints; a mismatched/missing record is explicitly not assessed.
 pub fn assess(contigs: &[ContigRecord], validation: &ValidationReport) -> Vec<StructureAssessment> {
     contigs
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(index, contig)| {
             let (gc_fraction, gc_bins) = gc_track(&contig.sequence);

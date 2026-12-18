@@ -8,7 +8,8 @@
 //! and deduplicated before coverage counting. Artificial doubled-reference ends
 //! cannot establish clipping evidence.
 //!
-//! Source reads are fetched in bounded batches and references are partitioned.
+//! Source reads are fetched in bounded batches. Standalone diagnostics indexes
+//! all references together; assembly validation retains bounded partitions.
 //! Fixed-size disk records are split into coordinate bins; one bin uses sparse
 //! endpoint events rather than a per-base genome array. A second bounded bin
 //! replay counts distinct reads near candidate clipping clusters, including
@@ -28,6 +29,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +82,7 @@ impl ValidationConfig {
         Self {
             nanopore,
             memory_gb,
+            batch_bases: 64 * 1024 * 1024,
             min_identity: 0.0,
             min_alignment: 0,
             clip_overhang: 1,
@@ -244,6 +247,18 @@ impl Spools {
                 .map(|i| dir.join(format!("bin-{i:06}.bin")))
                 .collect(),
             buffers: (0..count).map(|_| Vec::with_capacity(limit)).collect(),
+            limit,
+        }
+    }
+    fn diagnostics(dir: &Path, count: usize) -> Self {
+        let limit = (256 * 1024 * 1024 / count.max(1)).clamp(16 * 1024, 256 * 1024);
+        Self {
+            paths: (0..count)
+                .map(|i| dir.join(format!("bin-{i:06}.bin")))
+                .collect(),
+            // Grow only bins with actual evidence; empty/low-depth contigs do
+            // not need the full per-bin write buffer allocated in advance.
+            buffers: (0..count).map(|_| Vec::new()).collect(),
             limit,
         }
     }
@@ -444,6 +459,8 @@ struct QueryEvidence {
     secondary: usize,
     supplementary: usize,
     ambiguous: usize,
+    mapping_elapsed: Duration,
+    evidence_elapsed: Duration,
 }
 fn query_evidence(
     mapper: &Aligner,
@@ -455,8 +472,11 @@ fn query_evidence(
     c: &ValidationConfig,
     collect_variants: bool,
 ) -> QueryEvidence {
+    let mapping_started = Instant::now();
     let result = mapper.map_seq(&format!("qc_read_{query_id:020}"), sequence);
-    mapping_evidence_impl(
+    let mapping_elapsed = mapping_started.elapsed();
+    let evidence_started = Instant::now();
+    let mut evidence = mapping_evidence_impl(
         query_id,
         sequence,
         contigs,
@@ -465,7 +485,10 @@ fn query_evidence(
         c,
         result.mappings,
         collect_variants,
-    )
+    );
+    evidence.mapping_elapsed = mapping_elapsed;
+    evidence.evidence_elapsed = evidence_started.elapsed();
+    evidence
 }
 
 #[cfg(test)]
@@ -648,6 +671,8 @@ fn mapping_evidence_impl(
         secondary,
         supplementary,
         ambiguous: ambiguous_count,
+        mapping_elapsed: Duration::ZERO,
+        evidence_elapsed: Duration::ZERO,
     }
 }
 
@@ -1170,7 +1195,7 @@ impl ReadSource<'_> {
                     "validation source read exceeds mapper coordinate range"
                 );
                 if !batch.is_empty()
-                    && (batch.len() >= 1024
+                    && (batch.len() >= if c.paper_mapping { 8192 } else { 1024 }
                         || length > c.batch_bases
                         || bases > c.batch_bases.saturating_sub(length))
                 {
@@ -1372,11 +1397,48 @@ fn validate_source(
         .memory_gb
         .checked_mul(1_000_000_000)
         .context("validation memory overflow")?;
-    let reference_budget = memory / 64;
-    let metadata_budget = memory / 16;
+    // Standalone diagnostics ranks every placement against the entire assembly
+    // and reads the input once. Keep the assembly validator's bounded indexes.
+    let standalone_diagnostics = variants.is_some();
+    let reference_budget = if standalone_diagnostics {
+        usize::MAX
+    } else {
+        memory / 64
+    };
+    let metadata_budget = if standalone_diagnostics {
+        usize::MAX
+    } else {
+        memory / 16
+    };
     let bin_bases = (memory / 128 / 64).clamp(16 * 1024, 250_000);
-    let bin_budget = (memory / 16).max(16 * 1024 * 1024);
+    let bin_budget = if standalone_diagnostics {
+        usize::MAX
+    } else {
+        (memory / 16).max(16 * 1024 * 1024)
+    };
     fs::create_dir_all(scratch)?;
+    if variants.is_some() {
+        let (mut begin, mut partitions) = (0, 0);
+        while begin < contigs.len() {
+            begin = choose_reference_end(
+                contigs,
+                begin,
+                reference_budget,
+                metadata_budget,
+                bin_bases,
+                scratch,
+            )?
+            .end;
+            partitions += 1;
+        }
+        log::info!(
+            "Read-validation plan: all {} contigs in one index; {} complete input scan; {} mapping workers; {} MiB read batches",
+            contigs.len(),
+            partitions.max(1),
+            rayon::current_num_threads(),
+            c.batch_bases / (1024 * 1024),
+        );
+    }
     let mut report = ValidationReport {
         input_reads: 0,
         input_bases: 0,
@@ -1390,8 +1452,14 @@ fn validate_source(
         alarms_are_confirmed_errors: false,
         assesses_strain_phasing: false,
         coverage_policy: format!(
-            "Exact CIGAR M/=/X-aligned bases from all retained qualifying mappings, unioned per source-read/target. Conservative clipping alarms require independent read evidence and bridge rescue. Paper-inspired clipping uses exact aligned-side clip positions and distinct-read depth, excludes linear terminal 100 bp and artificial circular-copy ends, and retains only sites with depth > 10 and clipping fraction >= 1; all clipped-read counts remain summarized in display bins. This is not an exact reproduction of alignment-record pileups. Alarms are not confirmed assembly errors. Mapper secondary/parent score ratio: {}; secondary cap: {}. The mapper retains its native near-score exceptions. Primary labels and MAPQ are local to each reference partition, not globally ranked across partitions",
-            c.secondary_score_ratio, c.max_secondary_alignments
+            "Exact CIGAR M/=/X-aligned bases from all retained qualifying mappings, unioned per source-read/target. Conservative clipping alarms require independent read evidence and bridge rescue. Paper-inspired clipping uses exact aligned-side clip positions and distinct-read depth, excludes linear terminal 100 bp and artificial circular-copy ends, and retains only sites with depth > 10 and clipping fraction >= 1; all clipped-read counts remain summarized in display bins. This is not an exact reproduction of alignment-record pileups. Alarms are not confirmed assembly errors. Mapper secondary/parent score ratio: {}; secondary cap: {}. The mapper retains its native near-score exceptions. {}",
+            c.secondary_score_ratio,
+            c.max_secondary_alignments,
+            if standalone_diagnostics {
+                "All references share one index, so primary/secondary labels and MAPQ are ranked against the complete assembly"
+            } else {
+                "Primary labels and MAPQ are local to each reference partition, not globally ranked across partitions"
+            }
         ),
         config: c.clone(),
         contigs: contigs
@@ -1413,6 +1481,13 @@ fn validate_source(
     let mut source_stats: Option<SourceStats> = None;
     let mut begin = 0;
     while begin < contigs.len() {
+        let partition_started = Instant::now();
+        let mut index_elapsed = Duration::ZERO;
+        let mut input_loop_elapsed = Duration::ZERO;
+        let mut parallel_elapsed = Duration::ZERO;
+        let mut deposit_elapsed = Duration::ZERO;
+        let mut mapping_worker_elapsed = Duration::ZERO;
+        let mut evidence_worker_elapsed = Duration::ZERO;
         let plan = choose_reference_end(
             contigs,
             begin,
@@ -1423,16 +1498,28 @@ fn validate_source(
         )?;
         let end = plan.end;
         let reference_bases = plan.indexed_bases;
-        report.reference_partitions += 1;
-        log::info!(
-            "Read-validation reference partition {}: contigs {}..{}, {} indexed bases, {} bins, {} estimated metadata/buffer bytes",
-            report.reference_partitions,
-            begin,
-            end,
-            reference_bases,
-            plan.bins,
-            plan.estimated_metadata_bytes
+        ensure!(
+            !standalone_diagnostics || end == contigs.len(),
+            "diagnostic reference exceeds the mapper's target-count or index-coordinate range"
         );
+        report.reference_partitions += 1;
+        if standalone_diagnostics {
+            log::info!(
+                "Preparing global read-mapping index: {} contigs, {} indexed bases",
+                end - begin,
+                reference_bases,
+            );
+        } else {
+            log::info!(
+                "Read-validation reference partition {}: contigs {}..{}, {} indexed bases, {} bins, {} estimated metadata/buffer bytes",
+                report.reference_partitions,
+                begin,
+                end,
+                reference_bases,
+                plan.bins,
+                plan.estimated_metadata_bytes
+            );
+        }
         let temporary = tempfile::Builder::new()
             .prefix("read-qc-")
             .tempdir_in(scratch)?;
@@ -1457,11 +1544,25 @@ fn validate_source(
             };
             targets.push((format!("qc_target_{id:020}"), sequence));
         }
-        let mut spools = Spools::new(temporary.path(), bins.len());
+        let mut spools = if standalone_diagnostics {
+            Spools::diagnostics(temporary.path(), bins.len())
+        } else {
+            Spools::new(temporary.path(), bins.len())
+        };
         if reference_bases > 0 {
             let mapper = validation_mapper(targets, c)?;
+            index_elapsed = partition_started.elapsed();
+            log::info!(
+                "Read-validation partition {}: index ready; {} mapping workers; {:.3}s reference preparation/index build",
+                report.reference_partitions,
+                rayon::current_num_threads(),
+                index_elapsed.as_secs_f64()
+            );
             let collect_variants = variants.is_some();
+            let input_loop_started = Instant::now();
+            let mut last_progress = Instant::now();
             let stats = source.for_each_batch(c, |first, batch| {
+                let parallel_started = Instant::now();
                 let evidence: Vec<_> = batch
                     .par_iter()
                     .enumerate()
@@ -1478,7 +1579,11 @@ fn validate_source(
                         )
                     })
                     .collect();
+                parallel_elapsed += parallel_started.elapsed();
+                let deposit_started = Instant::now();
                 for (local, result) in evidence.into_iter().enumerate() {
+                    mapping_worker_elapsed += result.mapping_elapsed;
+                    evidence_worker_elapsed += result.evidence_elapsed;
                     report.retained_alignments += result.alignments as u64;
                     report.secondary_alignments += result.secondary as u64;
                     report.supplementary_alignments += result.supplementary as u64;
@@ -1534,15 +1639,31 @@ fn validate_source(
                         }
                     }
                 }
+                deposit_elapsed += deposit_started.elapsed();
                 if (first + batch.len()) / 10000 != first / 10000 {
-                    log::info!(
+                    log::debug!(
                         "Read-validation partition {}: mapped {} source reads",
                         report.reference_partitions,
                         first + batch.len()
                     );
                 }
+                if last_progress.elapsed() >= Duration::from_secs(30) {
+                    log::info!(
+                        "Read mapping: {} source reads processed in {:.1}s",
+                        first + batch.len(),
+                        input_loop_started.elapsed().as_secs_f64()
+                    );
+                    last_progress = Instant::now();
+                }
                 Ok(())
             })?;
+            input_loop_elapsed = input_loop_started.elapsed();
+            log::info!(
+                "Read mapping complete: {} source reads, {:.3} Gbases in {:.1}s",
+                stats.reads,
+                stats.bases as f64 / 1e9,
+                input_loop_elapsed.as_secs_f64()
+            );
             if let Some(previous) = source_stats {
                 ensure!(
                     stats == previous,
@@ -1554,33 +1675,53 @@ fn validate_source(
                 report.input_bases = stats.bases;
             }
         }
+        let reduction_started = Instant::now();
         let files = spools.finish()?;
         let mut all_gaps: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
         let mut depth_bases: HashMap<usize, u64> = HashMap::new();
         let mut pending_depth: Option<(usize, DepthPart)> = None;
-        for (index, bin) in bins.iter().copied().enumerate() {
-            let result = scan_bin(&files[index], bin, c, bin_budget)?;
-            for part in result.depth_bins {
-                if let Some((id, previous)) = &mut pending_depth
-                    && *id == bin.contig
-                    && previous.start / display_width(bin.contig_length)
-                        == part.start / display_width(bin.contig_length)
-                {
-                    previous.merge(part);
-                } else {
-                    if let Some((id, previous)) = pending_depth.take() {
-                        report.contigs[id].depth_bins.push(previous.finish());
+        let wave = if standalone_diagnostics {
+            rayon::current_num_threads().saturating_mul(2).max(1)
+        } else {
+            1
+        };
+        for (chunk, bin_chunk) in bins.chunks(wave).enumerate() {
+            let first = chunk * wave;
+            let results: Vec<_> = if standalone_diagnostics {
+                bin_chunk
+                    .par_iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(local, bin)| scan_bin(&files[first + local], bin, c, bin_budget))
+                    .collect::<Result<_>>()?
+            } else {
+                vec![scan_bin(&files[first], bin_chunk[0], c, bin_budget)?]
+            };
+            // Reduce bins in coordinate order, preserving display-bin joins,
+            // gap merging and every existing clipping/coverage tie rule.
+            for (bin, result) in bin_chunk.iter().zip(results) {
+                for part in result.depth_bins {
+                    if let Some((id, previous)) = &mut pending_depth
+                        && *id == bin.contig
+                        && previous.start / display_width(bin.contig_length)
+                            == part.start / display_width(bin.contig_length)
+                    {
+                        previous.merge(part);
+                    } else {
+                        if let Some((id, previous)) = pending_depth.take() {
+                            report.contigs[id].depth_bins.push(previous.finish());
+                        }
+                        pending_depth = Some((bin.contig, part));
                     }
-                    pending_depth = Some((bin.contig, part));
                 }
+                let contig = &mut report.contigs[bin.contig];
+                contig.paper_clipping_events.extend(result.paper_clips);
+                contig.aligned_bases += result.aligned;
+                contig.clipping_alarms.extend(result.clips);
+                contig.large_indels.extend(result.indels);
+                all_gaps.entry(bin.contig).or_default().extend(result.gaps);
+                *depth_bases.entry(bin.contig).or_default() += result.depth_bases;
             }
-            let contig = &mut report.contigs[bin.contig];
-            contig.paper_clipping_events.extend(result.paper_clips);
-            contig.aligned_bases += result.aligned;
-            contig.clipping_alarms.extend(result.clips);
-            contig.large_indels.extend(result.indels);
-            all_gaps.entry(bin.contig).or_default().extend(result.gaps);
-            *depth_bases.entry(bin.contig).or_default() += result.depth_bases;
         }
         if let Some((id, previous)) = pending_depth {
             report.contigs[id].depth_bins.push(previous.finish());
@@ -1602,6 +1743,20 @@ fn validate_source(
                 .clipping_alarms
                 .dedup_by(|a, b| a.position.abs_diff(b.position) <= c.clip_tolerance);
         }
+        log::info!(
+            "Read-validation partition {} timing: total {:.3}s; reference/index {:.3}s; input/decompression/other {:.3}s; parallel mapping+evidence {:.3}s; serial evidence deposit {:.3}s; coverage/clipping reduction {:.3}s; summed worker mapping {:.3}s, evidence construction {:.3}s (worker sums overlap, not additional wall time)",
+            report.reference_partitions,
+            partition_started.elapsed().as_secs_f64(),
+            index_elapsed.as_secs_f64(),
+            input_loop_elapsed
+                .saturating_sub(parallel_elapsed + deposit_elapsed)
+                .as_secs_f64(),
+            parallel_elapsed.as_secs_f64(),
+            deposit_elapsed.as_secs_f64(),
+            reduction_started.elapsed().as_secs_f64(),
+            mapping_worker_elapsed.as_secs_f64(),
+            evidence_worker_elapsed.as_secs_f64(),
+        );
         begin = end;
     }
     if source_stats.is_none() {
@@ -1775,6 +1930,70 @@ mod tests {
                 .map(|m| (m.target_id, m.is_primary, m.score))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn standalone_diagnostics_indexes_the_complete_assembly_and_ranks_globally() {
+        // Two mostly ambiguous 8 Mb contigs exceed the old 15.625 Mb reference
+        // cap at memory_gb=1, while keeping the actual seed/index work small.
+        let mut state = 0x243f_6a88_85a3_08d3_u64;
+        let read: Vec<_> = (0..12_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[((state >> 17) & 3) as usize]
+            })
+            .collect();
+        let mut exact = vec![b'N'; 8_000_000];
+        exact[..read.len()].copy_from_slice(&read);
+        let mut weak = exact.clone();
+        for position in (50..read.len()).step_by(50) {
+            weak[position] = if weak[position] == b'A' { b'C' } else { b'A' };
+        }
+        let contigs = vec![
+            ContigRecord {
+                id: "exact".into(),
+                sequence: exact,
+                coverage: 0.0,
+                circular: false,
+            },
+            ContigRecord {
+                id: "weak".into(),
+                sequence: weak,
+                coverage: 0.0,
+                circular: false,
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("reads.fasta");
+        let mut fasta = b">read\n".to_vec();
+        fasta.extend_from_slice(&read);
+        fasta.push(b'\n');
+        fs::write(&input, fasta).unwrap();
+        let config = ValidationConfig::paper_diagnostics(false, 1);
+        let (global, _) = validate_fastx_with_variants(
+            &contigs,
+            &[input.clone()],
+            &config,
+            dir.path(),
+            dir.path(),
+            &[vec![], vec![]],
+        )
+        .unwrap();
+        assert_eq!(global.reference_partitions, 1);
+        assert_eq!((global.input_reads, global.input_bases), (1, 12_000));
+        assert_eq!(global.retained_alignments, 1);
+        assert_eq!(global.contigs[0].aligned_bases, read.len());
+        assert_eq!(global.contigs[1].aligned_bases, 0);
+
+        // Structural validation still honors its reference budget. Separate
+        // indexes admit the weaker homolog as another panel-local primary.
+        let partitioned = validate_fastx(&contigs, &[input], &config, dir.path()).unwrap();
+        assert_eq!(partitioned.reference_partitions, 2);
+        assert_eq!(partitioned.input_reads, 1);
+        assert_eq!(partitioned.retained_alignments, 2);
+        assert!(partitioned.contigs[1].aligned_bases > 0);
     }
 
     #[test]

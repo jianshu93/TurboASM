@@ -10,7 +10,9 @@ use crate::{
     read_validation::{self, ValidationConfig, ValidationReport},
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use repeats::{RepeatAssessment, RepeatInterval};
+pub use repeats::{
+    RepeatAlignment, RepeatAssessment, RepeatFamily, RepeatInterval, RepeatLocus, RepeatStats,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -261,10 +263,117 @@ fn write_genes(
     Ok(())
 }
 
+fn write_repeat_tables(
+    out: &Path,
+    contigs: &[ContigRecord],
+    circular_status: &[Option<bool>],
+    repeats: &[RepeatAssessment],
+) -> Result<()> {
+    ensure!(
+        contigs.len() == repeats.len() && contigs.len() == circular_status.len(),
+        "repeat report does not match contig order"
+    );
+    let mut summary =
+        BufWriter::with_capacity(1 << 20, File::create(out.join("repeat_summary.tsv"))?);
+    let mut alignments =
+        BufWriter::with_capacity(1 << 20, File::create(out.join("repeat_alignments.tsv"))?);
+    let mut families =
+        BufWriter::with_capacity(1 << 20, File::create(out.join("repeat_families.tsv"))?);
+    writeln!(
+        summary,
+        "contig\tlength\tcircular\trepeat_bases\trepeat_fraction\trepeat_rich_circle\talignment_count\tdirect_alignment_count\tinverted_alignment_count\tmin_alignment_length\tmean_alignment_length\tmax_alignment_length\tmin_identity\tmean_identity\tmax_identity\tfamily_count\tresolved_family_count\tunresolved_family_count\tmax_observed_copy_count\tdetail_complete\tsearch_exhaustive\talignments_truncated\talignment_candidates\tstatus\tdetail_status"
+    )?;
+    writeln!(
+        alignments,
+        "contig\talignment_id\tquery_start_0based\tquery_end_exclusive\ttarget_start_0based\ttarget_end_exclusive\tstrand\talignment_length\tmatches\tidentity\tfamily_id\tsource"
+    )?;
+    writeln!(
+        families,
+        "contig\tfamily_id\tlongest_alignment_length\tmin_identity\tmax_identity\tobserved_copy_count\treported_locus_count\tcopy_status\tlocus_index\tstart_0based\tend_exclusive\tstrand"
+    )?;
+    let integer = |value: Option<usize>| value.map_or_else(|| "NA".into(), |v| v.to_string());
+    let decimal = |value: Option<f64>| value.map_or_else(|| "NA".into(), |v| format!("{v:.6}"));
+    for ((contig, circular), repeat) in contigs.iter().zip(circular_status).zip(repeats) {
+        let stats = &repeat.stats;
+        let fields = [
+            contig.id.clone(),
+            contig.sequence.len().to_string(),
+            circular
+                .map_or("unknown", |v| if v { "true" } else { "false" })
+                .into(),
+            repeat.repeat_bases.to_string(),
+            format!("{:.6}", repeat.repeat_fraction),
+            repeat.flag.to_string(),
+            stats.alignment_count.to_string(),
+            stats.direct_alignment_count.to_string(),
+            stats.inverted_alignment_count.to_string(),
+            integer(stats.min_alignment_length),
+            decimal(stats.mean_alignment_length),
+            stats.max_alignment_length.to_string(),
+            decimal(stats.min_identity),
+            decimal(stats.mean_identity),
+            decimal(stats.max_identity),
+            stats.family_count.to_string(),
+            stats.resolved_family_count.to_string(),
+            stats.unresolved_family_count.to_string(),
+            integer(stats.max_observed_copy_count),
+            repeat.detail_complete.to_string(),
+            repeat.search_exhaustive.to_string(),
+            repeat.alignments_truncated.to_string(),
+            repeat.alignment_candidates.to_string(),
+            repeat.status.replace(['\t', '\n', '\r'], " "),
+            repeat.detail_status.replace(['\t', '\n', '\r'], " "),
+        ];
+        writeln!(summary, "{}", fields.join("\t"))?;
+        for (index, alignment) in repeat.alignments.iter().enumerate() {
+            writeln!(
+                alignments,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
+                contig.id,
+                index + 1,
+                alignment.query_start,
+                alignment.query_end,
+                alignment.target_start,
+                alignment.target_end,
+                alignment.strand,
+                alignment.alignment_length,
+                alignment.matches,
+                alignment.identity,
+                integer(alignment.family_id),
+                alignment.source,
+            )?;
+        }
+        for family in &repeat.families {
+            for (index, locus) in family.loci.iter().enumerate() {
+                writeln!(
+                    families,
+                    "{}\t{}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    contig.id,
+                    family.id,
+                    family.repeat_length,
+                    family.min_identity,
+                    family.max_identity,
+                    integer(family.observed_copy_count),
+                    family.loci.len(),
+                    family.status.replace(['\t', '\n', '\r'], " "),
+                    index + 1,
+                    locus.start,
+                    locus.end,
+                    locus.strand,
+                )?;
+            }
+        }
+    }
+    summary.flush()?;
+    alignments.flush()?;
+    families.flush()?;
+    Ok(())
+}
+
 pub fn run(config: &DiagnosticsConfig) -> Result<()> {
     ensure!(
         config.threads > 0 && config.memory_gb > 0 && config.memory_gb <= 1024,
-        "diagnostics threads and memory budget must be positive (memory <=1024 GiB)"
+        "diagnostics threads and scratch buffering hint must be positive (memory-gb <=1024)"
     );
     ensure!(
         !config.inputs.is_empty(),
@@ -297,17 +406,27 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
     let report = pool.install(|| -> Result<DiagnosticsReport> {
         log::info!("Diagnosing {} contigs; {} have known circular status", contigs.len(), circular_status.iter().filter(|s| s.is_some()).count());
         log::info!("Predicting genes for variant impact and screening ribosomal-protein circles");
+        let annotation_started = Instant::now();
         let annotation = rp::assess_with_genes(&contigs, &rp::RpConfig { threads: config.threads, models: config.rp_models.clone() }, scratch.path())?;
         write_genes(&config.out_dir, &contigs, &annotation.genes)?;
         let gene_counts: Vec<_> = annotation.genes.iter().map(Vec::len).collect();
         log::info!("Annotated {} genes across {} contigs", gene_counts.iter().sum::<usize>(), contigs.len());
         let rp = annotation.rp;
+        let annotation_elapsed = annotation_started.elapsed();
+        let repeat_started = Instant::now();
+        log::info!("Analyzing direct and inverted repeats across {} contigs", contigs.len());
         let repeats = repeats::assess(&contigs)?;
+        write_repeat_tables(&config.out_dir, &contigs, &circular_status, &repeats)?;
+        let repeat_elapsed = repeat_started.elapsed();
         let validation_config = ValidationConfig::paper_diagnostics(config.nanopore, config.memory_gb);
+        let validation_started = Instant::now();
         let (validation, variants) = read_validation::validate_fastx_with_variants(&contigs, &config.inputs, &validation_config, scratch.path(), &config.out_dir, &annotation.genes)?;
+        let validation_elapsed = validation_started.elapsed();
+        let structure_started = Instant::now();
         let structure = structure::assess(&contigs, &validation);
+        log::info!("Diagnostic phase timing: gene/RP annotation+gene TSV {:.3}s; repeats {:.3}s; read validation+variants {:.3}s; GC/chimera {:.3}s", annotation_elapsed.as_secs_f64(), repeat_elapsed.as_secs_f64(), validation_elapsed.as_secs_f64(), structure_started.elapsed().as_secs_f64());
         Ok(DiagnosticsReport {
-            schema_version: 4,
+            schema_version: 5,
             software: serde_json::json!({
                 "turboasm": env!("CARGO_PKG_VERSION"),
                 "hmmer_pure_rs": "0.10.0",
@@ -318,6 +437,8 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "frag_gene_scan_rs_mode": "in-process library; embedded complete training model",
                 "rp_models": config.rp_models.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "bundled resources/rp/ribosomal.hmm.gz; see resources/rp/provenance.json".into()),
                 "diagnostic_alignment_profile": if config.nanopore { "map-ont -p 1 -N 5; ONT extension" } else { "map-hifi -p 1 -N 5 --secondary-seq equivalent" },
+                "reference_index_policy": "all contigs in one global index; source reads streamed once",
+                "repeat_details_policy": "contig self-alignments and observed repeat loci; incomplete searches and unresolved copy counts are labelled",
                 "variant_support_policy": "all retained primary, secondary and supplementary alignment observations; no MAPQ/primary-only gate in paper-style counts",
                 "default_variant_view": "all-retained-alignments; mapping-confident subset is optional",
                 "bundled_rp_provenance": serde_json::from_str::<serde_json::Value>(include_str!("../../resources/rp/provenance.json"))?,
@@ -330,15 +451,16 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "Diagnostics use native preset defaults with secondary score ratio 1.0 and at most five secondaries, matching the paper's -p 1 and default -N 5, including native near-score exceptions. The forced 512-occurrence index cap and NO_LJOIN override are removed. Secondary sequence is available in memory, equivalent in purpose to --secondary-seq. ONT uses map-ont as an extension beyond the paper's HiFi benchmark.".into(),
                 "Known circular references are doubled, projected modulo length and deduplicated; artificial reference-end clipping is suppressed. Unknown topology is mapped linearly and cannot establish either circular flag.".into(),
                 "Zero-coverage flags require an exact interval strictly longer than 1000 bp. Display bins never determine the flags.".into(),
-                "Exact-site clipping flags require >10 distinct aligned reads and clipped/depth >=1 at the aligned base; first/last 100 bp of linear references are excluded. Low-support clipping remains visible in display bins. Conservative no-spanning-read alarms are reported separately.".into(),
+                "Exact-site clipping flags require >10 distinct aligned reads and clipped/depth >=1 at the aligned base; first/last 100 bp of linear references are excluded. The paper describes at least 10x coverage; this distinct-read implementation uses at least 11. Only exact flags and conservative no-spanning-read alarms are shown by default. Raw clipped-read endpoint bins remain available as optional, initially hidden context; pooled bin counts are not exact-site clipping fractions.".into(),
                 "Repeat-rich circles: length <50000 bp, repeat union >70%, off-diagonal alignments >200 bp and >=80% identity. Rust seeded self-alignment differs in sensitivity from the paper's BLAST search.".into(),
-                "Exact direct/inverted suffix-array matches establish a repeat-coverage lower bound. Imperfect self-alignment is skipped when exact matches already establish a positive flag or a conservative anchor-work bound exceeds 500000. Work-capped negative results are explicitly incomplete, not clean assessments.".into(),
+                "Repeat statistics and self-alignment dotplots cover linear and circular contigs. Exact direct/inverted matches plus bounded seeded self-alignment establish a repeat-coverage lower bound. Statistics summarize retained, deduplicated representative alignments rather than every possible pair; incomplete searches and truncated details are explicitly labelled.".into(),
+                "Repeat-family copy counts describe distinct homologous loci observed in the assembled sequence, not biological copy number. Overlapping/tandem or inconsistent orientation groups can remain unresolved. repeat_summary.tsv, repeat_alignments.tsv and repeat_families.tsv retain the measurements, coordinates and completeness status used by the selected-contig dotplot.".into(),
                 "RP circles: length <500000 bp and >=3 distinct ribosomal-protein families, predicted with FragGeneScanRs and searched with hmmer-pure-rs. Gene-caller differences from the paper's Prodigal can change calls.".into(),
                 "GC fractions count G+C over canonical A/C/G/T only; ambiguous bases are excluded. Display windows target 1 kb and are capped at 2000 bins per contig.".into(),
                 "Paper-style variants count every retained primary, secondary and supplementary alignment observation, including MAPQ 0. Secondary reference support is preserved even if another placement of the same source read disagrees. Only artificial circular-index copies of an equivalent placement are deduplicated. At least 10 alignment observations are required; zero reference support is unsupported, nonzero but <50% is minority. No base-quality, MAPQ or primary-only gate applies to these counts.".into(),
                 "Small indels are 1–50 bp and normalized across equivalent repeat placements. Reference support requires both flanking anchors in a single aligned block; alternate support also requires aligned anchors at the normalized locus. Missing anchors and conflicting/compound placements are unassessed. Other clean alleles contribute to callable depth separately from the displayed alternate allele. Assembly-length rates and callable-base SNV rates have separate denominators.".into(),
                 "The default view uses all-retained-alignment support. The optional mapping-confident subset separately requires at least 10 unique unconflicted source reads backed by nonsecondary MAPQ >=10 placements corroborating the paper-style category. It never removes secondary reference support from paper-style counts. This additional tier is not a paper-defined filter or calibrated error probability, and is unassessed with multiple reference partitions.".into(),
-                "Coverage/clipping use distinct-source-read unions; variant depth counts alignment observations and may differ from plotted coverage. Circular-copy deduplication and bounded reference partitions remain adaptations. With multiple partitions, secondary ranking is panel-local rather than the paper's single-index global ranking. The Rust mapper does not guarantee bit-identical minimap2 v2.28 alignments.".into(),
+                "Coverage/clipping use distinct-source-read unions; variant depth counts alignment observations and may differ from plotted coverage. Circular-copy deduplication remains an adaptation. All contigs share one index so primary/secondary ranking and MAPQ use the complete assembly. The Rust mapper does not guarantee bit-identical minimap2 v2.28 alignments.".into(),
                 "All observed small variants are streamed to small_variants.tsv; JSON/HTML retain bounded examples (prioritizing paper-style minority/unsupported sites with mapping-confidence annotations) and per-contig bins, including separate low-depth/conflict status. A circular deletion's exclusive end is unwrapped and can exceed contig length when wraps_origin is true. Gene IDs are local to a contig and resolve through genes.tsv. Gene overlap and non-triplet indel length indicate potential impact, not verified loss of function.".into(),
                 "FragGeneScanRs gene-impact annotation covers all contigs. Contigs over 1 MiB use <=1 MiB windows with 16 kb overlap on each side and midpoint ownership; unusually long genes and boundary predictions may be incomplete. RP-eligible circles remain whole, preserving their original annotation policy.".into(),
                 "Structural indel markers require >150 bp, following Figure 2; they are read evidence, not standalone confirmed errors.".into(),
@@ -346,9 +468,12 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
             ], validation, circular_status, repeats, rp, gene_counts, variants, structure,
         })
     })?;
+    let json_started = Instant::now();
     let mut json = BufWriter::new(File::create(config.out_dir.join("report.json"))?);
     serde_json::to_writer(&mut json, &report)?;
     json.flush()?;
+    let json_elapsed = json_started.elapsed();
+    let summary_started = Instant::now();
     let mut summary = BufWriter::new(File::create(config.out_dir.join("summary.tsv"))?);
     writeln!(
         summary,
@@ -391,7 +516,15 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
         )?;
     }
     summary.flush()?;
-    html::write_report(&config.out_dir, &report)?;
+    let summary_elapsed = summary_started.elapsed();
+    let html_started = Instant::now();
+    pool.install(|| html::write_report(&config.out_dir, &report))?;
+    log::info!(
+        "Diagnostic report timing: JSON {:.3}s; summary TSV {:.3}s; HTML/SVG {:.3}s",
+        json_elapsed.as_secs_f64(),
+        summary_elapsed.as_secs_f64(),
+        html_started.elapsed().as_secs_f64()
+    );
     log::info!(
         "Diagnostics finished in {:.3}s; open {}",
         started.elapsed().as_secs_f64(),
@@ -403,6 +536,72 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_exports_keep_physical_loci_and_measured_identities() -> Result<()> {
+        let mut state = 0x6a09_e667_f3bc_c909_u64;
+        let motif: Vec<_> = (0..500)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[(state & 3) as usize]
+            })
+            .collect();
+        let contigs = vec![ContigRecord {
+            id: "repeat<>&".into(),
+            sequence: [motif.clone(), vec![b'N'; 30], motif].concat(),
+            coverage: 0.0,
+            circular: false,
+        }];
+        let repeats = repeats::assess(&contigs)?;
+        assert!(
+            !repeats[0].flag,
+            "a linear repeat is not a repeat-rich-circle flag"
+        );
+        assert!(
+            repeats[0]
+                .families
+                .iter()
+                .any(|f| f.observed_copy_count == Some(2))
+        );
+        let out = tempfile::tempdir()?;
+        write_repeat_tables(out.path(), &contigs, &[Some(false)], &repeats)?;
+        for name in [
+            "repeat_summary.tsv",
+            "repeat_alignments.tsv",
+            "repeat_families.tsv",
+        ] {
+            let text = fs::read_to_string(out.path().join(name))?;
+            let mut lines = text.lines();
+            let columns = lines.next().unwrap().split('\t').count();
+            for line in lines {
+                assert_eq!(line.split('\t').count(), columns, "{name}");
+                assert_eq!(line.split('\t').next(), Some("repeat<>&"));
+            }
+        }
+        let text = fs::read_to_string(out.path().join("repeat_alignments.tsv"))?;
+        let rows: Vec<Vec<_>> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').collect())
+            .collect();
+        assert_eq!(rows.len(), repeats[0].alignments.len());
+        assert!(rows.iter().any(|row| {
+            row[2] == "0"
+                && row[3] == "500"
+                && row[4] == "530"
+                && row[5] == "1030"
+                && row[9] == "1.000000"
+        }));
+        let text = fs::read_to_string(out.path().join("repeat_families.tsv"))?;
+        assert!(
+            text.lines()
+                .skip(1)
+                .any(|line| line.split('\t').nth(5) == Some("2"))
+        );
+        Ok(())
+    }
     #[test]
     fn topology_is_explicit_and_metadata_never_invents_linear_labels() -> Result<()> {
         let dir = tempfile::tempdir()?;

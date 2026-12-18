@@ -315,7 +315,7 @@ fn diagnostics_command() -> Command {
         .arg(Arg::new("circular-metadata").long("circular-metadata").value_parser(value_parser!(PathBuf)).help("Topology TSV with contig/circular columns, or GFA with TP:Z tags; adjacent TurboASM metadata is detected automatically"))
         .arg(Arg::new("nanopore").long("nanopore").action(ArgAction::SetTrue).help("Use nanopore read-mapping parameters; default is HiFi"))
         .arg(Arg::new("threads").short('t').long("threads").value_parser(value_parser!(usize)).help("Worker threads; defaults to available CPUs"))
-        .arg(Arg::new("memory-gb").long("memory-gb").default_value("8").value_parser(value_parser!(usize)).help("Reference and scratch planning budget in GiB; not a hard RAM limit"))
+        .arg(Arg::new("memory-gb").long("memory-gb").default_value("8").value_parser(value_parser!(usize)).help("Scratch buffering hint in GB; the complete assembly is indexed together, with no hard RAM limit"))
         .arg(Arg::new("rp-models").long("rp-models").value_parser(value_parser!(PathBuf)).help("Optional replacement RP HMM file (plain or gzip); defaults to bundled, versioned profiles"))
 }
 

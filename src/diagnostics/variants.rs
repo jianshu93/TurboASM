@@ -2,18 +2,20 @@
 //! These are diagnostics, not calibrated variant calls or proof of assembly errors.
 //!
 //! Exact-reference matches are run encoded. Coordinate-bin spools are scanned
-//! twice, so memory depends on one bin rather than assembly size or read count.
+//! twice, retaining only a small ordered wave of bins for parallel finalization.
 use crate::{
     dedup::ContigRecord,
     mapper::api::{Mapping, Strand},
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const BIN: usize = 16_384;
@@ -764,8 +766,24 @@ pub(crate) struct VariantSpools {
     used: BTreeSet<(usize, usize)>,
     buffers: HashMap<(usize, usize), Vec<u8>>,
     buffered: usize,
+    buffer_limit: usize,
     memory_limit: usize,
     mapping_confidence_eligible: bool,
+    spooled_bytes: u64,
+    spool_flushes: u64,
+    spool_file_appends: u64,
+    spool_flush_time: Duration,
+}
+
+struct PreparedBin {
+    target: usize,
+    path: PathBuf,
+    sites: Vec<VariantSite>,
+    callable: u64,
+    tsv: Vec<u8>,
+    scan_time: Duration,
+    annotation_output_time: Duration,
+    profile: ScanProfile,
 }
 
 impl VariantSpools {
@@ -791,9 +809,16 @@ impl VariantSpools {
             used: BTreeSet::new(),
             buffers: HashMap::new(),
             buffered: 0,
-            memory_limit: (memory_gb.max(1).saturating_mul(1_000_000_000) / 32)
-                .clamp(8 << 20, 128 << 20),
+            // The CLI budget is a buffering hint, not a reference or per-bin
+            // admission limit. Coalesce writes across many short contigs.
+            buffer_limit: (memory_gb.max(1).saturating_mul(1_000_000_000) / 8)
+                .clamp(64 << 20, 1 << 30),
+            memory_limit: usize::MAX,
             mapping_confidence_eligible: true,
+            spooled_bytes: 0,
+            spool_flushes: 0,
+            spool_file_appends: 0,
+            spool_flush_time: Duration::ZERO,
         })
     }
     /// MAPQ and primary status are only globally interpretable when all
@@ -805,14 +830,22 @@ impl VariantSpools {
         self.scratch.join(format!("variants-{target}-{bin}.bin"))
     }
     fn flush(&mut self) -> Result<()> {
+        if self.buffers.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
         for ((target, bin), bytes) in std::mem::take(&mut self.buffers) {
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.path(target, bin))?
                 .write_all(&bytes)?;
+            self.spooled_bytes = self.spooled_bytes.saturating_add(bytes.len() as u64);
+            self.spool_file_appends += 1;
         }
         self.buffered = 0;
+        self.spool_flushes += 1;
+        self.spool_flush_time += started.elapsed();
         Ok(())
     }
     fn record(
@@ -821,8 +854,8 @@ impl VariantSpools {
         bins: impl Iterator<Item = usize>,
         record: &Record,
     ) -> Result<()> {
-        let mut bytes = Vec::with_capacity(RECORD_BYTES);
-        record.write(&mut bytes)?;
+        let mut bytes = [0u8; RECORD_BYTES];
+        record.write(&mut bytes.as_mut_slice())?;
         for bin in bins {
             self.used.insert((target, bin));
             self.buffers
@@ -833,7 +866,7 @@ impl VariantSpools {
         }
         // Flush only between records. A source read's records remain contiguous
         // within each bin even when the bounded buffer is written repeatedly.
-        if self.buffered >= self.memory_limit.min(8 << 20) {
+        if self.buffered >= self.buffer_limit {
             self.flush()?;
         }
         Ok(())
@@ -987,12 +1020,71 @@ impl VariantSpools {
         Ok(())
     }
 
+    fn prepare_bin(
+        &self,
+        target: usize,
+        bin: usize,
+        contigs: &[&ContigRecord],
+        genes: &[Vec<super::rp::GeneAnnotation>],
+    ) -> Result<PreparedBin> {
+        let c = contigs[target];
+        let start = bin * BIN;
+        let end = (start + BIN).min(c.sequence.len());
+        let path = self.path(target, bin);
+        let scan_started = Instant::now();
+        let (mut sites, callable, profile) = scan_bin(&path, start, end, c, self.memory_limit)?;
+        let scan_time = scan_started.elapsed();
+        let output_started = Instant::now();
+        // A bin only touches nearby genes, plus the origin halo for a
+        // circular deletion. Preserve annotation order within every site.
+        let annotations: Vec<_> = genes
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(|g| {
+                (g.start < end.saturating_add(MAX_INDEL) && g.end > start)
+                    || (c.circular
+                        && end.saturating_add(MAX_INDEL) > c.sequence.len()
+                        && g.start < MAX_INDEL)
+            })
+            .collect();
+        let mut tsv = Vec::with_capacity(sites.len().saturating_mul(256));
+        for site in &mut sites {
+            assess_mapping_confidence(site, self.mapping_confidence_eligible);
+            site.genes = annotations
+                .iter()
+                .filter(|g| overlaps(site, g.start, g.end, c.sequence.len()))
+                .map(|g| g.id.to_string())
+                .collect();
+            write_site(&mut tsv, &c.id, site)?;
+        }
+        Ok(PreparedBin {
+            target,
+            path,
+            sites,
+            callable,
+            tsv,
+            scan_time,
+            annotation_output_time: output_started.elapsed(),
+            profile,
+        })
+    }
+
     pub(crate) fn finish(
         mut self,
         contigs: &[&ContigRecord],
         genes: &[Vec<super::rp::GeneAnnotation>],
     ) -> Result<Vec<VariantAssessment>> {
+        let started = Instant::now();
+        let spool_flush_before_finish = self.spool_flush_time;
         self.flush()?;
+        let finish_spool_flush_time = self.spool_flush_time - spool_flush_before_finish;
+        let mut scan_time = Duration::ZERO;
+        let mut scan_profile = ScanProfile::default();
+        let mut annotation_output_time = Duration::ZERO;
+        let mut parallel_bin_time = Duration::ZERO;
+        let mut ordered_output_time = Duration::ZERO;
+        let mut sites_written = 0_u64;
         let mut output = BufWriter::new(File::create(self.out_dir.join("small_variants.tsv"))?);
         writeln!(
             output,
@@ -1002,41 +1094,41 @@ impl VariantSpools {
             .iter()
             .map(|c| VariantAssessment::new(c, self.mapping_confidence_eligible))
             .collect();
-        for &(target, bin) in &self.used {
-            let c = contigs[target];
-            let start = bin * BIN;
-            let end = (start + BIN).min(c.sequence.len());
-            let path = self.path(target, bin);
-            let (sites, callable) = scan_bin(&path, start, end, c, self.memory_limit)?;
-            let report = &mut reports[target];
-            report.callable_bases += callable;
-            // A bin only touches nearby genes, plus the origin halo for a
-            // circular deletion. Avoid all-genes x all-sites work on long,
-            // strain-rich contigs while preserving exact overlap decisions.
-            let annotations: Vec<_> = genes
-                .get(target)
-                .into_iter()
-                .flatten()
-                .filter(|g| {
-                    (g.start < end.saturating_add(MAX_INDEL) && g.end > start)
-                        || (c.circular
-                            && end.saturating_add(MAX_INDEL) > c.sequence.len()
-                            && g.start < MAX_INDEL)
-                })
+        let used: Vec<_> = self.used.iter().copied().collect();
+        let workers = rayon::current_num_threads().max(1);
+        // Keep only a small wave of completed bins in RAM. Indexed collection
+        // and serial reduction preserve contig/bin/site order and the exact
+        // priority-based example selection independently of worker scheduling.
+        for wave in used.chunks(workers.saturating_mul(2)) {
+            let parallel_started = Instant::now();
+            let prepared: Vec<_> = wave
+                .par_iter()
+                .map(|&(target, bin)| self.prepare_bin(target, bin, contigs, genes))
                 .collect();
-            for mut site in sites {
-                assess_mapping_confidence(&mut site, self.mapping_confidence_eligible);
-                site.genes = annotations
-                    .iter()
-                    .filter(|g| overlaps(&site, g.start, g.end, c.sequence.len()))
-                    .map(|g| g.id.to_string())
-                    .collect();
-                write_site(&mut output, &c.id, &site)?;
-                summarize(report, site, c.sequence.len());
+            parallel_bin_time += parallel_started.elapsed();
+            let output_started = Instant::now();
+            for bin in prepared {
+                let bin = bin?;
+                scan_time += bin.scan_time;
+                scan_profile.input += bin.profile.input;
+                scan_profile.snv_sweep += bin.profile.snv_sweep;
+                scan_profile.indel_replay += bin.profile.indel_replay;
+                scan_profile.indel_key_group_checks += bin.profile.indel_key_group_checks;
+                annotation_output_time += bin.annotation_output_time;
+                sites_written += bin.sites.len() as u64;
+                output.write_all(&bin.tsv)?;
+                let report = &mut reports[bin.target];
+                report.callable_bases += bin.callable;
+                for site in bin.sites {
+                    summarize(report, site, contigs[bin.target].sequence.len());
+                }
+                fs::remove_file(bin.path)?;
             }
-            fs::remove_file(path)?;
+            ordered_output_time += output_started.elapsed();
         }
+        let output_flush_started = Instant::now();
         output.flush()?;
+        let output_flush_time = output_flush_started.elapsed();
         for (report, c) in reports.iter_mut().zip(contigs) {
             let unsupported = report.unsupported_snvs + report.unsupported_indels;
             let minority = report.minority_snvs + report.minority_indels;
@@ -1057,6 +1149,31 @@ impl VariantSpools {
             report.frameshift_genes.dedup();
             report.sites.sort_unstable_by_key(|site| site.position);
         }
+        let elapsed = started.elapsed();
+        let accounted =
+            finish_spool_flush_time + parallel_bin_time + ordered_output_time + output_flush_time;
+        log::info!(
+            "Variant evidence summary: {} bins, {} sites; {:.3} GB spooled in {:.3}s ({} flushes, {} file appends); finalization {:.3}s: parallel bins {:.3}s with {} workers (worker-summed scans {:.3}s: input {:.3}s, SNV sweep {:.3}s, indel replay {:.3}s, {} indel key/group checks; annotation/TSV {:.3}s), ordered output/aggregation {:.3}s, final spool/TSV flush {:.3}s, other {:.3}s; {:.3} GB TSV",
+            self.used.len(),
+            sites_written,
+            self.spooled_bytes as f64 / 1e9,
+            self.spool_flush_time.as_secs_f64(),
+            self.spool_flushes,
+            self.spool_file_appends,
+            elapsed.as_secs_f64(),
+            parallel_bin_time.as_secs_f64(),
+            workers,
+            scan_time.as_secs_f64(),
+            scan_profile.input.as_secs_f64(),
+            scan_profile.snv_sweep.as_secs_f64(),
+            scan_profile.indel_replay.as_secs_f64(),
+            scan_profile.indel_key_group_checks,
+            annotation_output_time.as_secs_f64(),
+            ordered_output_time.as_secs_f64(),
+            (finish_spool_flush_time + output_flush_time).as_secs_f64(),
+            elapsed.saturating_sub(accounted).as_secs_f64(),
+            output.get_ref().metadata().map_or(0, |m| m.len()) as f64 / 1e9,
+        );
         Ok(reports)
     }
 }
@@ -1125,7 +1242,7 @@ fn assess_mapping_confidence(site: &mut VariantSite, eligible: bool) {
     site.ambiguous_mapping_evidence = raw_call && !site.mapping_confident_disagreement;
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct IndelCounts {
     reference: u64,
     alternate: u64,
@@ -1156,13 +1273,23 @@ fn span_supports(span: &Record, event: &Indel, length: usize, circular: bool) ->
     }
 }
 
+#[derive(Default)]
+struct ScanProfile {
+    input: Duration,
+    snv_sweep: Duration,
+    indel_replay: Duration,
+    /// Number of visits to a bin's indel keys across read/placement cohorts.
+    indel_key_group_checks: u64,
+}
+
 fn scan_bin(
     path: &Path,
     start: usize,
     end: usize,
     c: &ContigRecord,
     memory_limit: usize,
-) -> Result<(Vec<VariantSite>, u64)> {
+) -> Result<(Vec<VariantSite>, u64, ScanProfile)> {
+    let input_started = Instant::now();
     // Differences yield exact per-base counts with O(BIN) retained storage.
     let mut diffs = vec![[0i64; 15]; end - start + 1];
     let mut candidates: BTreeMap<Indel, IndelCounts> = BTreeMap::new();
@@ -1206,6 +1333,11 @@ fn scan_bin(
             );
         }
     }
+    let mut profile = ScanProfile {
+        input: input_started.elapsed(),
+        ..ScanProfile::default()
+    };
+    let snv_started = Instant::now();
     let (mut values, mut callable) = ([0i64; 15], 0);
     let mut sites = Vec::new();
     for (offset, difference) in diffs.iter().enumerate().take(end - start) {
@@ -1286,6 +1418,8 @@ fn scan_bin(
             frameshift: false,
         });
     }
+    profile.snv_sweep = snv_started.elapsed();
+    let indel_started = Instant::now();
     // Read-group replay establishes per-allele reference/alternate/conflict
     // votes, deduplicating supplementary alignments and doubled circle copies.
     if !candidates.is_empty() {
@@ -1294,7 +1428,14 @@ fn scan_bin(
         let (mut current, mut group) = (None, Vec::new());
         while let Some(record) = Record::read(&mut reader)? {
             if current.is_some_and(|r| r != record.read) {
-                count_indel_evidence(&group, &keys, &mut candidates, c.sequence.len(), c.circular);
+                let evaluations = count_indel_evidence(
+                    &group,
+                    &keys,
+                    &mut candidates,
+                    c.sequence.len(),
+                    c.circular,
+                );
+                profile.indel_key_group_checks += keys.len() as u64 * evaluations as u64;
                 group.clear();
             }
             current = Some(record.read);
@@ -1307,7 +1448,9 @@ fn scan_bin(
                 "a read has too much small-variant evidence; increase --memory-gb"
             );
         }
-        count_indel_evidence(&group, &keys, &mut candidates, c.sequence.len(), c.circular);
+        let evaluations =
+            count_indel_evidence(&group, &keys, &mut candidates, c.sequence.len(), c.circular);
+        profile.indel_key_group_checks += keys.len() as u64 * evaluations as u64;
         for (event, counts) in candidates {
             let depth = counts.reference + counts.alternate + counts.other;
             let (mut support, fraction, ci) = classify(Some(counts.reference), depth);
@@ -1362,10 +1505,11 @@ fn scan_bin(
             });
         }
     }
+    profile.indel_replay = indel_started.elapsed();
     sites.sort_unstable_by(|a, b| {
         (a.position, &a.kind, &a.alternate).cmp(&(b.position, &b.kind, &b.alternate))
     });
-    Ok((sites, callable))
+    Ok((sites, callable, profile))
 }
 
 fn events_overlap(a: &Indel, b: &Indel, length: usize, circular: bool) -> bool {
@@ -1393,22 +1537,55 @@ fn count_indel_evidence(
     counts: &mut BTreeMap<Indel, IndelCounts>,
     length: usize,
     circular: bool,
-) {
-    let mut alignments: BTreeMap<u32, Vec<&Record>> = BTreeMap::new();
+) -> usize {
     let useful: Vec<_> = group
         .iter()
         .filter(|r| matches!(r.kind, SPAN | INSERTION | DELETION))
         .collect();
+    if let Some(first) = useful.first()
+        && useful
+            .iter()
+            .all(|record| record.alignment == first.alignment)
+    {
+        // With one retained placement, the raw alignment-record cohort and
+        // the optional unique-read cohort contain exactly the same records.
+        // Evaluate each allele once while updating both sets of counters.
+        count_indel_group(
+            &useful,
+            keys,
+            counts,
+            length,
+            circular,
+            IndelCountMode::Both,
+        );
+        return 1;
+    }
+    let mut alignments: BTreeMap<u32, Vec<&Record>> = BTreeMap::new();
     for &record in &useful {
         alignments.entry(record.alignment).or_default().push(record);
     }
     // The source-read cohort is unchanged and supplies only confidence and
     // conflict diagnostics. Every mapping record independently supplies raw
     // alleles, including a reference secondary of a read with another ALT.
-    count_indel_group(&useful, keys, counts, length, circular, false);
+    count_indel_group(
+        &useful,
+        keys,
+        counts,
+        length,
+        circular,
+        IndelCountMode::ReadConfidence,
+    );
     for records in alignments.values() {
-        count_indel_group(records, keys, counts, length, circular, true);
+        count_indel_group(records, keys, counts, length, circular, IndelCountMode::Raw);
     }
+    1 + alignments.len()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndelCountMode {
+    Raw,
+    ReadConfidence,
+    Both,
 }
 
 fn count_indel_group(
@@ -1417,8 +1594,10 @@ fn count_indel_group(
     counts: &mut BTreeMap<Indel, IndelCounts>,
     length: usize,
     circular: bool,
-    raw: bool,
+    mode: IndelCountMode,
 ) {
+    let raw = mode != IndelCountMode::ReadConfidence;
+    let read_confidence = mode != IndelCountMode::Raw;
     let spans: Vec<_> = group.iter().copied().filter(|r| r.kind == SPAN).collect();
     let observed: Vec<_> = group
         .iter()
@@ -1470,7 +1649,7 @@ fn count_indel_group(
         // homopolymer shift. Exclude that alignment from reference votes while
         // still detecting an incompatible reference vote from another mapping.
         if conflicting || ((alternative || other) && reference) {
-            if !raw {
+            if read_confidence {
                 count.conflicting += 1;
             }
         } else if alternative {
@@ -1479,7 +1658,8 @@ fn count_indel_group(
                 if !confident_alt {
                     count.ambiguous += 1;
                 }
-            } else if confident_alt {
+            }
+            if read_confidence && confident_alt {
                 count.confident_alternate += 1;
             }
         } else if other {
@@ -1491,7 +1671,8 @@ fn count_indel_group(
                 if !confident {
                     count.ambiguous += 1;
                 }
-            } else if confident {
+            }
+            if read_confidence && confident {
                 count.confident_other += 1;
             }
         } else if reference {
@@ -1501,7 +1682,8 @@ fn count_indel_group(
                 if !confident {
                     count.ambiguous += 1;
                 }
-            } else if confident {
+            }
+            if read_confidence && confident {
                 count.confident_reference += 1;
             }
         } else if unanchored && raw {
@@ -1706,6 +1888,221 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn indel_record(kind: u8, start: usize, end: usize, allele: &[u8]) -> Record {
+        Record {
+            read: 1,
+            start,
+            end,
+            kind,
+            code: 0,
+            confident: true,
+            allele: allele.to_vec(),
+            alignment: 7,
+        }
+    }
+
+    fn assert_indel_dispatch(
+        name: &str,
+        key: Indel,
+        group: &[Record],
+        circular: bool,
+        expected: IndelCounts,
+        evaluations: usize,
+    ) {
+        let keys = [key.clone()];
+        let mut actual = BTreeMap::from([(key.clone(), IndelCounts::default())]);
+        assert_eq!(
+            count_indel_evidence(group, &keys, &mut actual, 20, circular),
+            evaluations,
+            "{name}: evaluator calls"
+        );
+
+        // The original path evaluates the source-read cohort separately from
+        // every retained alignment, even when those cohorts are identical.
+        let useful: Vec<_> = group
+            .iter()
+            .filter(|r| matches!(r.kind, SPAN | INSERTION | DELETION))
+            .collect();
+        let mut generic = BTreeMap::from([(key.clone(), IndelCounts::default())]);
+        count_indel_group(
+            &useful,
+            &keys,
+            &mut generic,
+            20,
+            circular,
+            IndelCountMode::ReadConfidence,
+        );
+        let mut alignments: BTreeMap<u32, Vec<&Record>> = BTreeMap::new();
+        for record in useful {
+            alignments.entry(record.alignment).or_default().push(record);
+        }
+        for records in alignments.values() {
+            count_indel_group(
+                records,
+                &keys,
+                &mut generic,
+                20,
+                circular,
+                IndelCountMode::Raw,
+            );
+        }
+        assert_eq!(actual, generic, "{name}: generic equivalence");
+        assert_eq!(actual[&key], expected, "{name}: allele support");
+    }
+
+    #[test]
+    fn single_alignment_indel_scan_preserves_raw_and_confident_votes() {
+        let key = Indel {
+            position: 8,
+            kind: INSERTION,
+            allele: b"A".to_vec(),
+        };
+        for confident in [false, true] {
+            let mut span = indel_record(SPAN, 0, 20, b"");
+            span.confident = confident;
+            assert_indel_dispatch(
+                "reference",
+                key.clone(),
+                &[span],
+                false,
+                IndelCounts {
+                    reference: 1,
+                    ambiguous: u64::from(!confident),
+                    confident_reference: u64::from(confident),
+                    ..Default::default()
+                },
+                1,
+            );
+            for (allele, is_alt) in [(b"A".as_slice(), true), (b"G".as_slice(), false)] {
+                let mut event = indel_record(INSERTION, 8, 1, allele);
+                event.confident = confident;
+                assert_indel_dispatch(
+                    "alternate or other allele with its own reference-spanning M blocks",
+                    key.clone(),
+                    &[
+                        indel_record(SPAN, 0, 12, b""),
+                        indel_record(SPAN, 12, 8, b""),
+                        event,
+                    ],
+                    false,
+                    IndelCounts {
+                        alternate: u64::from(is_alt),
+                        other: u64::from(!is_alt),
+                        ambiguous: u64::from(!confident),
+                        confident_alternate: u64::from(is_alt && confident),
+                        confident_other: u64::from(!is_alt && confident),
+                        ..Default::default()
+                    },
+                    1,
+                );
+            }
+        }
+        for code in [1, 2] {
+            let mut event = indel_record(INSERTION, 8, 1, b"A");
+            event.code = code;
+            assert_indel_dispatch(
+                "complex or unanchored event",
+                key.clone(),
+                &[event],
+                false,
+                IndelCounts {
+                    conflicting: u64::from(code == 1),
+                    unanchored: u64::from(code == 2),
+                    ..Default::default()
+                },
+                1,
+            );
+        }
+        assert_indel_dispatch(
+            "incompatible clean events",
+            key.clone(),
+            &[
+                indel_record(INSERTION, 8, 1, b"A"),
+                indel_record(INSERTION, 8, 1, b"G"),
+            ],
+            false,
+            IndelCounts {
+                conflicting: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut unrelated_base = indel_record(RAW_BASE, 8, 9, b"");
+        unrelated_base.alignment = 99;
+        assert_indel_dispatch(
+            "uninformative span and unrelated base record",
+            key,
+            &[indel_record(SPAN, 0, 5, b""), unrelated_base],
+            false,
+            IndelCounts::default(),
+            1,
+        );
+    }
+
+    #[test]
+    fn indel_scan_dispatch_preserves_circular_and_multiple_alignment_semantics() {
+        assert_indel_dispatch(
+            "reference span wrapping the origin",
+            Indel {
+                position: 0,
+                kind: INSERTION,
+                allele: b"A".to_vec(),
+            },
+            &[indel_record(SPAN, 17, 8, b"")],
+            true,
+            IndelCounts {
+                reference: 1,
+                confident_reference: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_indel_dispatch(
+            "deletion wrapping the origin",
+            Indel {
+                position: 19,
+                kind: DELETION,
+                allele: b"AC".to_vec(),
+            },
+            &[
+                indel_record(SPAN, 16, 8, b""),
+                indel_record(DELETION, 19, 2, b"AC"),
+            ],
+            true,
+            IndelCounts {
+                alternate: 1,
+                confident_alternate: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut secondary_reference = indel_record(SPAN, 0, 20, b"");
+        secondary_reference.alignment = 8;
+        secondary_reference.confident = false;
+        assert_indel_dispatch(
+            "separate reference and alternate mappings retain both raw votes",
+            Indel {
+                position: 8,
+                kind: INSERTION,
+                allele: b"A".to_vec(),
+            },
+            &[
+                indel_record(SPAN, 0, 20, b""),
+                indel_record(INSERTION, 8, 1, b"A"),
+                secondary_reference,
+            ],
+            false,
+            IndelCounts {
+                reference: 1,
+                alternate: 1,
+                conflicting: 1,
+                ambiguous: 1,
+                ..Default::default()
+            },
+            3,
+        );
+    }
+
     fn mapping(
         cigar: &str,
         start: usize,
@@ -1804,6 +2201,83 @@ mod tests {
                 vec![mapping(&format!("{len}M"), 0, len, 0, len, Strand::Forward)],
             )
         }
+    }
+
+    #[test]
+    fn parallel_bin_finalization_preserves_tsv_reports_and_example_selection() {
+        let length = 3 * BIN + 117;
+        let sequence: Vec<_> = (0..length).map(|i| b"ACGT"[i % 4]).collect();
+        let contigs: Vec<_> = [false, true]
+            .into_iter()
+            .enumerate()
+            .map(|(i, circular)| {
+                let mut c = contig(&sequence, circular);
+                c.id = format!("contig_{i}");
+                c
+            })
+            .collect();
+        let references: Vec<_> = contigs.iter().collect();
+        let genes: Vec<_> = contigs
+            .iter()
+            .map(|_| {
+                vec![
+                    super::super::rp::GeneAnnotation {
+                        id: 7,
+                        start: BIN - 20,
+                        end: BIN + 20,
+                        strand: "+".into(),
+                        window_edge: false,
+                    },
+                    super::super::rp::GeneAnnotation {
+                        id: 2,
+                        start: 0,
+                        end: length,
+                        strand: "-".into(),
+                        window_edge: false,
+                    },
+                ]
+            })
+            .collect();
+        let run = |threads| {
+            let scratch = tempfile::tempdir().unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let mut spool =
+                VariantSpools::new(scratch.path(), output.path(), &references, 1).unwrap();
+            for (target, c) in contigs.iter().enumerate() {
+                let mut query = c.sequence.clone();
+                for position in (6..length).step_by(11) {
+                    query[position] = if query[position] == b'A' { b'C' } else { b'A' };
+                }
+                let breakpoint = BIN - 2;
+                query.insert(breakpoint, b'G');
+                let m = mapping(
+                    &format!("{breakpoint}M1I{}M", length - breakpoint),
+                    0,
+                    length,
+                    0,
+                    query.len(),
+                    Strand::Forward,
+                );
+                let mut evidence = QueryEvidence::default();
+                evidence.add_mapping(&query, &c.sequence, c.circular, &m);
+                for read in 0..12 {
+                    spool.deposit(read, target, &evidence).unwrap();
+                }
+            }
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let reports = pool.install(|| spool.finish(&references, &genes)).unwrap();
+            assert!(reports.iter().all(|r| r.sites_truncated));
+            assert!(reports.iter().all(|r| r.unsupported_snvs > 2000));
+            assert!(reports.iter().all(|r| r.unsupported_indels == 1));
+            (
+                fs::read(output.path().join("small_variants.tsv")).unwrap(),
+                serde_json::to_vec(&reports).unwrap(),
+            )
+        };
+        assert_eq!(run(1), run(4));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! mapping, gene calling or diagnostic decisions run in the browser.
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fmt::Write as _, fs, path::Path};
@@ -31,6 +32,9 @@ struct Summary {
     breakpoints: usize,
     repeat_flag: bool,
     repeat_partial: bool,
+    repeat_alignment_count: usize,
+    repeat_family_count: usize,
+    repeat_max_observed_copy_count: Option<usize>,
     rp_flag: bool,
 }
 
@@ -40,80 +44,99 @@ pub fn write_report(out: &Path, report: &super::DiagnosticsReport) -> Result<()>
     fs::write(out.join("assets/report.css"), STYLE)?;
     fs::write(out.join("assets/index.js"), INDEX_SCRIPT)?;
     fs::write(out.join("assets/viewer.js"), VIEWER_SCRIPT)?;
-    let mut summaries = Vec::with_capacity(report.validation.contigs.len());
-    for (i, contig) in report.validation.contigs.iter().enumerate() {
-        let repeats = report
-            .repeats
-            .get(i)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        let rp = report
-            .rp
-            .get(i)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        let circular = report.circular_status.get(i).copied().flatten();
-        let structure = report
-            .structure
-            .get(i)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        let variants = report
-            .variants
-            .get(i)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        let data = json!({
-            "contig": contig,
-            "circular_status": circular,
-            "repeats": repeats,
-            "rp": rp,
-            "structure": structure,
-            "variants": variants,
-            "gene_count": report.gene_counts.get(i).copied().unwrap_or(0),
-        });
-        summaries.push(Summary {
-            index: i,
-            id: contig.id.clone(),
-            length: contig.length,
-            depth: contig.mean_depth,
-            gc_fraction: data["structure"]["gc_fraction"].as_f64(),
-            circular,
-            gaps: contig.zero_coverage_gaps.len(),
-            clips: array(&data["contig"], "paper_clipping_events")
-                .iter()
-                .filter(|event| event["flag"].as_bool().unwrap_or(false))
-                .count(),
-            unsupported_junctions: contig.clipping_alarms.len(),
-            snvs: number(&data["variants"], "snv_sites") as usize,
-            small_indels: number(&data["variants"], "indel_sites") as usize,
-            variant_flags: variant_flag_count(&data["variants"]),
-            raw_variant_flags: raw_variant_flag_count(&data["variants"]),
-            mapping_confident_flags: mapping_confident_flag_count(&data["variants"]),
-            ambiguous_variant_sites: number(&data["variants"], "ambiguous_evidence_sites") as usize,
-            variant_confidence_eligible: data["variants"]["mapping_confidence_eligible"]
-                .as_bool()
-                .unwrap_or(false),
-            chimera_flag: data["structure"]["chimera"]["flag"]
-                .as_bool()
-                .unwrap_or(false),
-            breakpoints: array(&data["structure"]["chimera"], "candidates").len(),
-            repeat_flag: data["repeats"]["flag"].as_bool().unwrap_or(false),
-            repeat_partial: data["repeats"]["status"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("partial:")),
-            rp_flag: data["rp"]["flag"].as_bool().unwrap_or(false),
-        });
-        fs::write(
-            out.join(format!("contigs/{i:08}.html")),
-            contig_page(&data)?,
-        )
-        .with_context(|| format!("writing diagnostic view for {}", contig.id))?;
-    }
+    // Each page owns its temporary JSON/SVG and a distinct numeric path. Keep
+    // indexed collection order so the summary and default selection are stable
+    // across worker counts, then publish the index after every page is written.
+    let summaries = report
+        .validation
+        .contigs
+        .par_iter()
+        .enumerate()
+        .map(|(i, contig)| -> Result<Summary> {
+            let repeats = report
+                .repeats
+                .get(i)
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let rp = report
+                .rp
+                .get(i)
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let circular = report.circular_status.get(i).copied().flatten();
+            let structure = report
+                .structure
+                .get(i)
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let variants = report
+                .variants
+                .get(i)
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let data = json!({
+                "contig": contig,
+                "circular_status": circular,
+                "repeats": repeats,
+                "rp": rp,
+                "structure": structure,
+                "variants": variants,
+                "gene_count": report.gene_counts.get(i).copied().unwrap_or(0),
+            });
+            let summary = Summary {
+                index: i,
+                id: contig.id.clone(),
+                length: contig.length,
+                depth: contig.mean_depth,
+                gc_fraction: data["structure"]["gc_fraction"].as_f64(),
+                circular,
+                gaps: contig.zero_coverage_gaps.len(),
+                clips: array(&data["contig"], "paper_clipping_events")
+                    .iter()
+                    .filter(|event| event["flag"].as_bool().unwrap_or(false))
+                    .count(),
+                unsupported_junctions: contig.clipping_alarms.len(),
+                snvs: number(&data["variants"], "snv_sites") as usize,
+                small_indels: number(&data["variants"], "indel_sites") as usize,
+                variant_flags: variant_flag_count(&data["variants"]),
+                raw_variant_flags: raw_variant_flag_count(&data["variants"]),
+                mapping_confident_flags: mapping_confident_flag_count(&data["variants"]),
+                ambiguous_variant_sites: number(&data["variants"], "ambiguous_evidence_sites")
+                    as usize,
+                variant_confidence_eligible: data["variants"]["mapping_confidence_eligible"]
+                    .as_bool()
+                    .unwrap_or(false),
+                chimera_flag: data["structure"]["chimera"]["flag"]
+                    .as_bool()
+                    .unwrap_or(false),
+                breakpoints: array(&data["structure"]["chimera"], "candidates").len(),
+                repeat_flag: data["repeats"]["flag"].as_bool().unwrap_or(false),
+                repeat_partial: data["repeats"]["status"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("partial:"))
+                    || data["repeats"]["detail_complete"].as_bool() == Some(false),
+                repeat_alignment_count: number(&data["repeats"]["stats"], "alignment_count")
+                    as usize,
+                repeat_family_count: number(&data["repeats"]["stats"], "family_count") as usize,
+                repeat_max_observed_copy_count: data["repeats"]["stats"]["max_observed_copy_count"]
+                    .as_u64()
+                    .map(|n| n as usize),
+                rp_flag: data["rp"]["flag"].as_bool().unwrap_or(false),
+            };
+            fs::write(
+                out.join(format!("contigs/{i:08}.html")),
+                contig_page(&data)?,
+            )
+            .with_context(|| format!("writing diagnostic view for {}", contig.id))?;
+            Ok(summary)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let notes = json!({
         "paper": report.paper,
         "notes": report.notes,
@@ -159,7 +182,7 @@ fn index_page(summaries: &Value, notes: &Value) -> Result<String> {
 <p id="dataset" class="small"></p><label for="search">Find a contig</label>
 <input id="search" type="search" placeholder="Contig name" autocomplete="off">
 <div class="filter-grid"><label><input id="flagged" type="checkbox"> Flagged only</label>
-<label for="signal-filter">Signal</label><select id="signal-filter"><option value="all">All signals</option><option value="gap">Zero-coverage gap</option><option value="clip">Clipping / unsupported junction</option><option value="variant">All mappings: minority / unsupported variants</option><option value="confident">Optional mapping-confident disagreements</option><option value="ambiguous">Ambiguous mapping evidence</option><option value="observed">Any observed small variant</option><option value="chimera">Possible chimera</option><option value="breakpoint">Structural breakpoint evidence</option><option value="repeat">Repeat-rich circle</option><option value="incomplete">Repeat search incomplete</option><option value="rp">RP circle</option><option value="unknown">Circular status unknown</option></select>
+<label for="signal-filter">Signal</label><select id="signal-filter"><option value="all">All signals</option><option value="gap">Zero-coverage gap</option><option value="clip">Clipping / unsupported junction</option><option value="variant">All mappings: minority / unsupported variants</option><option value="confident">Optional mapping-confident disagreements</option><option value="ambiguous">Ambiguous mapping evidence</option><option value="observed">Any observed small variant</option><option value="chimera">Possible chimera</option><option value="breakpoint">Structural breakpoint evidence</option><option value="repeat">Repeat-rich circle</option><option value="self-repeat">Has repeat self-alignments</option><option value="incomplete">Repeat search incomplete</option><option value="rp">RP circle</option><option value="unknown">Circular status unknown</option></select>
 <label for="sort">Sort contigs</label><select id="sort"><option value="flags">Flags, then length</option><option value="length">Length</option><option value="depth">Mean depth</option><option value="name">Name</option></select></div>
 <p id="shown" class="small muted" aria-live="polite"></p><div id="contig-list" class="contig-list" aria-label="Contigs"></div>
 <button id="more" hidden>Show 200 more</button>
@@ -180,6 +203,7 @@ fn index_page(summaries: &Value, notes: &Value) -> Result<String> {
 fn contig_page(data: &Value) -> Result<String> {
     let name = data["contig"]["id"].as_str().unwrap_or("Contig");
     let svg = signal_svg(data);
+    let repeat_panel = repeat_panel(data);
     Ok(format!(
         r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{} — assembly diagnostics</title><link rel="stylesheet" href="../assets/report.css"></head>
@@ -195,8 +219,10 @@ fn contig_page(data: &Value) -> Result<String> {
 <label><input type="checkbox" data-track="gc" checked><span class="swatch gc"></span>GC content (0–100%)</label>
 <p class="small muted">G+C / A+C+G+T in display windows; ambiguous bases excluded. Breaks indicate no canonical bases.</p>
 <label><input type="checkbox" data-track="gaps" checked><span class="swatch gaps"></span>Zero coverage &gt;1 kb</label>
-<label><input type="checkbox" data-track="clips" checked><span class="swatch clips"></span>Clipping events</label>
-<p class="small muted">Pale spans: reads with clipped ends, by bin. Orange ticks: flagged exact positions. Dashed ticks: conservative unsupported junctions.</p>
+<label><input type="checkbox" data-track="clips" checked><span class="swatch clips"></span>Clipping warnings</label>
+<p class="small muted">Orange ticks: 100% clipping at an exact position with at least 11 distinct aligned reads. Dashed ticks: conservative unsupported junctions. Linear terminal 100 bp are excluded from exact-site flags.</p>
+<label><input id="show-raw-clips" type="checkbox" data-track="clip-context"><span class="swatch clip-context"></span>Raw clipped-read endpoints (context)</label>
+<p class="small muted">Off by default. Faint gray spans pool endpoints anywhere in a display bin; they are not warnings or a clipping percentage at one position.</p>
 <label><input type="checkbox" data-track="chimera" checked><span class="swatch chimera"></span>Structural breakpoints</label>
 <p class="small muted">Gray: read-support evidence. Red: possible chimera with a GC or depth shift. These are screening candidates.</p>
 <label><input type="checkbox" data-track="snvs" checked><span class="swatch snvs"></span>SNV sites per display bin</label>
@@ -213,6 +239,7 @@ fn contig_page(data: &Value) -> Result<String> {
 <div id="plot-shell" class="plot-shell">{svg}<div id="tooltip" class="plot-tooltip" hidden></div></div></div>
 <div id="x-axis" class="x-axis"></div><p id="hover-status" class="small hover-status" aria-live="off">Move over the plot to inspect a coordinate.</p>
 <p id="variant-confidence-status" class="small evidence-note"></p>
+{repeat_panel}
 <details open><summary>Evidence intervals and gene hits</summary><div id="evidence"></div></details>
 <details><summary>Assessment details</summary><div id="assessment-details"></div></details>
 </section></div><script id="contig-data" type="application/json">{}</script><script src="../assets/viewer.js"></script></body></html>"##,
@@ -228,6 +255,197 @@ fn number(v: &Value, key: &str) -> f64 {
 
 fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn repeat_panel(data: &Value) -> String {
+    let repeats = &data["repeats"];
+    let stats = &repeats["stats"];
+    let status = repeats["detail_status"].as_str().unwrap_or("Not assessed");
+    let complete = repeats["detail_complete"].as_bool() == Some(true);
+    let truncated = repeats["alignments_truncated"].as_bool() == Some(true);
+    let percent = |value: &Value| {
+        value.as_f64().filter(|v| v.is_finite()).map_or_else(
+            || "Not assessed".to_owned(),
+            |v| format!("{:.2}%", 100.0 * v),
+        )
+    };
+    let length_range = stats["min_alignment_length"].as_u64().map_or_else(
+        || "Not assessed".to_owned(),
+        |min| {
+            format!(
+                "{min}–{} bp",
+                number(stats, "max_alignment_length") as usize
+            )
+        },
+    );
+    let mean_length = stats["mean_alignment_length"]
+        .as_f64()
+        .map_or_else(|| "Not assessed".to_owned(), |mean| format!("{mean:.1} bp"));
+    let identity_range = if stats["min_identity"].is_number() {
+        format!(
+            "{}–{}",
+            percent(&stats["min_identity"]),
+            percent(&stats["max_identity"])
+        )
+    } else {
+        "Not assessed".to_owned()
+    };
+    let mut html = format!(
+        r##"<section class="repeat-inspection" aria-labelledby="repeat-heading"><h2 id="repeat-heading">Within-contig self-alignment</h2>
+<div class="repeat-layout"><aside class="repeat-controls"><h3>Repeat plot controls</h3>
+<label for="repeat-min-length">Minimum alignment length (bp)</label><input id="repeat-min-length" type="number" min="0" step="1" value="0">
+<label for="repeat-min-identity">Minimum identity (%)</label><input id="repeat-min-identity" type="number" min="0" max="100" step="0.1" value="0">
+<label for="repeat-orientation">Orientation</label><select id="repeat-orientation"><option value="all">Direct and inverted</option><option value="direct">Direct only</option><option value="inverted">Inverted only</option></select>
+<h3>Legend</h3><p class="small"><span class="swatch repeat-direct"></span>Direct repeat (+)<br><span class="swatch repeat-inverted"></span>Inverted repeat (−)</p>
+<p class="small muted">Opacity ranges from 0.2 at 80% identity to 1 at 100%, clamped outside that range. Hover over a line for coordinates, length, identity and evidence source. Each retained pair is shown once; reciprocal hits are not mirrored.</p>
+<p class="small muted">Dashed gray diagonal: identity guide only, excluded from alignment counts. Both axes use 0-based contig boundaries in bp; intervals are half-open.</p>
+<button id="save-repeat-svg">Save repeat SVG</button><p id="repeat-visible-count" class="small" aria-live="polite"></p>
+<h3>Retained-hit statistics</h3><dl class="repeat-stats"><dt>Candidate observations before deduplication</dt><dd>{}</dd><dt>Representative alignments</dt><dd>{}</dd><dt>Direct / inverted</dt><dd>{} / {}</dd><dt>Alignment length, min–max</dt><dd>{}</dd><dt>Mean alignment length</dt><dd>{}</dd><dt>Identity, min–max</dt><dd>{}</dd><dt>Mean identity</dt><dd>{}</dd><dt>Repeat families</dt><dd>{}</dd><dt>Resolved / unresolved families</dt><dd>{} / {}</dd><dt>Maximum observed distinct loci</dt><dd>{}</dd></dl>
+<p class="small repeat-detail-status">{}</p>"##,
+        number(repeats, "alignment_candidates") as usize,
+        number(stats, "alignment_count") as usize,
+        number(stats, "direct_alignment_count") as usize,
+        number(stats, "inverted_alignment_count") as usize,
+        length_range,
+        mean_length,
+        identity_range,
+        percent(&stats["mean_identity"]),
+        number(stats, "family_count") as usize,
+        number(stats, "resolved_family_count") as usize,
+        number(stats, "unresolved_family_count") as usize,
+        stats["max_observed_copy_count"]
+            .as_u64()
+            .map_or_else(|| "Unresolved".into(), |v| v.to_string()),
+        escape_html(status),
+    );
+    if truncated {
+        html.push_str("<p class=\"small caution\">Alignment detail limit reached. Statistics and families describe retained representative hits.</p>");
+    }
+    if !complete {
+        html.push_str("<p class=\"small caution\">Partial detail search. A blank plot does not establish absence of repeats.</p>");
+    }
+    if repeats["search_exhaustive"].as_bool() != Some(true) {
+        html.push_str("<p class=\"small muted\">Repeat discovery is not exhaustive. Sequence similarity and observed loci do not establish biological copy number or an assembly error.</p>");
+    }
+    html.push_str("<p class=\"small\"><a href=\"../repeat_alignments.tsv\">Alignments TSV</a> · <a href=\"../repeat_families.tsv\">Families TSV</a> · <a href=\"../repeat_summary.tsv\">Summary TSV</a></p></aside><div class=\"repeat-results\"><div class=\"repeat-dotplot\">");
+    html.push_str(&repeat_dotplot_svg(data));
+    html.push_str("</div><p class=\"small muted\">Only this contig is shown. Display filters change the plotted retained alignments; statistics and families remain unfiltered.</p><section class=\"evidence-group\"><h3>Repeat families and observed loci</h3>");
+    let families = array(repeats, "families");
+    if families.is_empty() {
+        html.push_str("<p class=\"small muted\">No repeat families retained. See the search status before interpreting an empty result.</p>");
+    } else {
+        html.push_str("<p class=\"small muted\">Locus strands are relative to the family's leftmost representative. The longest alignment is not an inferred repeat-unit length; see the assessment for unresolved overlap or tandem structure.</p><table><thead><tr><th>Family</th><th>Longest alignment (bp)</th><th>Identity range</th><th>Observed distinct loci</th><th>Loci [start, end), strand</th><th>Assessment</th></tr></thead><tbody>");
+        for family in families {
+            let loci = array(family, "loci")
+                .iter()
+                .map(|locus| {
+                    format!(
+                        "[{}, {}), {}",
+                        number(locus, "start") as usize,
+                        number(locus, "end") as usize,
+                        escape_html(locus["strand"].as_str().unwrap_or("?"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = write!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>{}–{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                number(family, "id") as usize,
+                number(family, "repeat_length") as usize,
+                percent(&family["min_identity"]),
+                percent(&family["max_identity"]),
+                family["observed_copy_count"]
+                    .as_u64()
+                    .map_or_else(|| "Unresolved".into(), |v| v.to_string()),
+                loci,
+                escape_html(family["status"].as_str().unwrap_or("Unresolved")),
+            );
+        }
+        html.push_str("</tbody></table>");
+    }
+    html.push_str("</section></div></div></section>");
+    html
+}
+
+fn repeat_dotplot_svg(data: &Value) -> String {
+    let length = number(&data["contig"], "length").max(1.0);
+    let x = |p: f64| 64.0 + 512.0 * p / length;
+    let y = |p: f64| 576.0 - 512.0 * p / length;
+    let mut svg = String::from(
+        r##"<svg id="repeat-dotplot" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Within-contig self-alignment dotplot; direct and inverted repeats" viewBox="0 0 640 640"><rect width="640" height="640" fill="white"/><path d="M64 64V576H576" fill="none" stroke="#526677"/><path d="M64 576L576 64" fill="none" stroke="#9aa7b2" stroke-dasharray="5 5"><title>Identity guide only; not an alignment</title></path><g fill="#526677" font-family="sans-serif" font-size="11">"##,
+    );
+    for tick in 0..=4 {
+        let p = length * tick as f64 / 4.0;
+        let _ = write!(
+            svg,
+            r##"<text x="{:.3}" y="595" text-anchor="middle">{:.0}</text><text x="55" y="{:.3}" text-anchor="end">{:.0}</text>"##,
+            x(p),
+            p,
+            y(p) + 4.0,
+            p
+        );
+    }
+    svg.push_str(r##"<text x="320" y="625" text-anchor="middle">Query contig position (bp)</text><text transform="translate(15 320) rotate(-90)" text-anchor="middle">Target contig position (bp)</text></g><g id="repeat-hit-lines" stroke-width="2" stroke-linecap="round">"##);
+    let mut retained = 0;
+    for hit in array(&data["repeats"], "alignments") {
+        let (qs, qe, ts, te) = (
+            number(hit, "query_start"),
+            number(hit, "query_end"),
+            number(hit, "target_start"),
+            number(hit, "target_end"),
+        );
+        let Some(identity) = hit["identity"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        else {
+            continue;
+        };
+        let inverted = hit["strand"].as_str() == Some("-");
+        if qs < 0.0
+            || ts < 0.0
+            || qs >= qe
+            || ts >= te
+            || qe > length
+            || te > length
+            || (!inverted && qs == ts && qe == te)
+        {
+            continue;
+        }
+        let (orientation, color) = if inverted {
+            ("inverted", "#8753a5")
+        } else {
+            ("direct", "#167d8d")
+        };
+        let title = format!(
+            "{} repeat; query [{qs:.0}, {qe:.0}); target [{ts:.0}, {te:.0}); {} bp; {:.2}% identity; source: {}; family: {}",
+            if inverted { "Inverted" } else { "Direct" },
+            number(hit, "alignment_length") as usize,
+            identity * 100.0,
+            hit["source"].as_str().unwrap_or("unknown"),
+            hit["family_id"]
+                .as_u64()
+                .map_or_else(|| "unresolved".into(), |v| v.to_string()),
+        );
+        let _ = write!(
+            svg,
+            r##"<line class="repeat-hit" data-aligned-bases="{}" data-identity="{identity:.9}" data-orientation="{orientation}" x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{color}" stroke-opacity="{:.3}"><title>{}</title></line>"##,
+            number(hit, "alignment_length") as usize,
+            x(qs),
+            y(if inverted { te } else { ts }),
+            x(qe),
+            y(if inverted { ts } else { te }),
+            0.2 + 0.8 * ((identity - 0.8) / 0.2).clamp(0.0, 1.0),
+            escape_html(&title),
+        );
+        retained += 1;
+    }
+    svg.push_str("</g>");
+    if retained == 0 {
+        svg.push_str("<text x=\"320\" y=\"310\" text-anchor=\"middle\" fill=\"#526677\" font-family=\"sans-serif\" font-size=\"13\">No retained off-diagonal alignments</text>");
+    }
+    svg.push_str("</svg>");
+    svg
 }
 
 fn raw_variant_flag_count(v: &Value) -> usize {
@@ -368,16 +586,19 @@ fn signal_svg(data: &Value) -> String {
             }
         }
     }
-    svg.push_str(r##"</g><g data-signal="clips"><g fill="#c36a10" opacity="0.2">"##);
+    // A bin pools endpoints at unrelated positions. Keep this context separate
+    // from exact-site warnings, hidden even before JavaScript runs or on export.
+    svg.push_str(r##"</g><g data-signal="clip-context" style="display:none" fill="#778391" opacity="0.12">"##);
     for bin in bins.iter().filter(|b| number(b, "clipped_reads") > 0.0) {
         let _ = write!(
             svg,
-            r##"<rect x="{:.3}" y="348" width="{:.3}" height="24"/>"##,
+            r##"<rect x="{:.3}" y="348" width="{:.3}" height="24"><title>Raw context only: {:.0} distinct reads with endpoints anywhere in this bin; not an exact-site clipping fraction</title></rect>"##,
             x(number(bin, "start")),
-            x(number(bin, "end")) - x(number(bin, "start"))
+            x(number(bin, "end")) - x(number(bin, "start")),
+            number(bin, "clipped_reads")
         );
     }
-    svg.push_str(r##"</g><g stroke="#c36a10" stroke-width="2">"##);
+    svg.push_str(r##"</g><g data-signal="clips"><g stroke="#c36a10" stroke-width="2">"##);
     for clip in array(c, "paper_clipping_events")
         .iter()
         .filter(|e| e["flag"].as_bool().unwrap_or(false))
@@ -519,6 +740,8 @@ fn signal_svg(data: &Value) -> String {
 }
 
 const STYLE: &str = r##"
+.swatch.clip-context{background:#778391;opacity:.35}
+.repeat-inspection{margin:28px 0;padding-top:22px;border-top:1px solid #d7e1ea}.repeat-layout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:24px}.repeat-controls{padding:16px;background:#f6f9fc;border:1px solid #d7e1ea;border-radius:6px;align-self:start}.repeat-controls h3{font-size:.95rem;margin:20px 0 10px}.repeat-controls h3:first-child{margin-top:0}.repeat-results{min-width:0}.repeat-dotplot{max-width:760px;margin:0 auto}.repeat-dotplot svg{display:block;width:100%;height:auto;aspect-ratio:1}.repeat-direct{background:#167d8d}.repeat-inverted{background:#8753a5}.repeat-hit{cursor:help}.repeat-hit:hover{stroke-width:4;stroke-opacity:1}.repeat-stats{font-size:.82rem;line-height:1.4;margin:0}.repeat-stats dt{color:#53667a;margin-top:9px}.repeat-stats dd{margin:2px 0 0;font-weight:600}.repeat-detail-status{overflow-wrap:anywhere}@media(max-width:850px){.repeat-layout{grid-template-columns:1fr}.repeat-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}.repeat-controls h3,.repeat-controls p,.repeat-controls dl,.repeat-controls button{grid-column:1/-1}.repeat-controls label{grid-column:1}.repeat-controls input,.repeat-controls select{grid-column:2;align-self:center}.repeat-stats{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:10px}.repeat-stats dt,.repeat-stats dd{margin-top:7px}.repeat-stats dd{text-align:right}}@media print{.repeat-controls input,.repeat-controls select,.repeat-controls button{display:none}.repeat-layout{grid-template-columns:210px minmax(0,1fr)}}
 :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#23364a;background:#f5f8fb;font-size:14px;color-scheme:light}*{box-sizing:border-box}body{margin:0}h1{font-size:1.5rem;line-height:1.3;margin:0 0 12px;overflow-wrap:anywhere}h2{font-size:1.03rem;margin:0 0 12px}p{line-height:1.5;margin:8px 0 14px}button,input,select{font:inherit}button,input[type=search],input[type=number],select{border:1px solid #b7c6d4;border-radius:5px;background:white;color:#23364a;padding:8px;max-width:100%}button{cursor:pointer}button:hover{background:#eaf3fa}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #8bb9da;outline-offset:2px}input[type=search],input[type=number],select{width:100%}label{display:block;margin:9px 0 5px;line-height:1.4}input[type=checkbox]{vertical-align:middle;margin-right:7px;accent-color:#17669b}.small{font-size:.85rem}.muted{color:#5c6b7b}.caution{color:#714b1e;background:#fff7e6;padding:10px;border-radius:5px}.index-page{display:grid;grid-template-columns:300px minmax(0,1fr);height:100vh;overflow:hidden}.contig-sidebar{padding:24px 18px;overflow:auto;background:#fff;border-right:1px solid #d7e1ea}.selected-contig{min-width:0;height:100vh}.selected-contig iframe{width:100%;height:100%;border:0}.contig-list{display:flex;flex-direction:column;gap:5px}.contig-button{width:100%;text-align:left;background:#f9fbfd;padding:10px;border-color:#d8e1e9}.contig-button[aria-current=true]{background:#e5f1fa;border-color:#17669b;box-shadow:inset 3px 0 #17669b}.contig-button strong{display:block;overflow-wrap:anywhere;font-size:.92rem;margin-bottom:5px}.contig-button span{font-size:.79rem}.contig-button .badges{margin-top:5px}.badges{display:flex;gap:5px;flex-wrap:wrap}.badge{font-size:.76rem;padding:3px 7px;border-radius:4px;background:#edf2f7;color:#445367}.badge.gap{background:#fbe7e9;color:#a02d3a}.badge.clip{background:#fff0db;color:#925009}.badge.repeat{background:#f0e8f8;color:#714597}.badge.ambiguous{background:#e7edf4;color:#475b70}.evidence-note{background:#eef3f7;padding:10px;border-radius:5px;color:#475b70}.badge.variant{background:#f7e7ef;color:#9a3854}.badge.chimera{background:#f9e4e9;color:#a12d46}.badge.rp{background:#dff2ed;color:#186356}.badge.unknown{background:#f0f0f0;color:#626262}.methods{margin-top:22px;border-top:1px solid #d7e1ea;padding-top:14px}.methods p{font-size:.85rem}.methods a{color:#17669b}.methods pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.78rem}summary{cursor:pointer;font-weight:600;line-height:1.5}.contig-page{padding:24px}.contig-page header{margin-bottom:24px}.contig-page header p{color:#53667a}.viewer-layout{display:grid;grid-template-columns:215px minmax(0,1fr);gap:30px}.inspection-controls{padding:18px;background:#fff;border:1px solid #d7e1ea;border-radius:8px;align-self:start}.inspection-controls h2:not(:first-child){margin-top:25px}.inspection-controls .small{line-height:1.45}.button-row{display:flex;gap:6px;margin-top:8px}.button-row button{flex:1;font-size:.8rem;padding:7px 5px}.swatch{display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:2px;vertical-align:baseline}.coverage{background:#17669b}.gc{background:#397d47}.chimera{background:#ad3449}.snvs{background:#a13d52}.indels{background:#704fa2}.gaps{background:#cf3f4e}.clips{background:#c36a10}.repeats{background:#8b5ab5}.rp{background:#268478}.plot-panel{min-width:0;background:#fff;border:1px solid #d7e1ea;border-radius:8px;padding:20px}.plot-row{display:flex;margin-top:18px;height:600px}.track-labels{position:relative;width:74px;flex-shrink:0;color:#5b6c7e;font-size:.77rem}.track-labels span{position:absolute;right:9px}.depth-max{top:3px}.depth-half{top:80px}.depth-zero{top:158px}.gc-max{top:183px}.gc-half{top:233px}.gc-zero{top:283px}.gap-label{top:313px}.clip-label{top:353px}.chimera-label{top:393px}.snv-label{top:433px}.indel-label{top:473px}.repeat-label{top:513px}.rp-label{top:553px}.plot-shell{position:relative;min-width:0;flex:1;touch-action:none;cursor:crosshair}.plot-shell svg{display:block;width:100%;height:600px;overflow:hidden}.plot-shell.dragging{cursor:grabbing}.plot-tooltip{position:absolute;z-index:2;pointer-events:none;background:#203548;color:white;padding:7px 9px;border-radius:5px;font-size:.78rem;line-height:1.5;box-shadow:0 2px 8px #0002;white-space:pre-line;max-width:250px}.x-axis{display:flex;justify-content:space-between;margin-left:74px;font-size:.75rem;color:#5b6c7e;padding-top:7px;gap:5px}.hover-status{min-height:2.8em;color:#53667a;margin-left:74px}.plot-panel details{border-top:1px solid #e0e7ee;margin-top:18px;padding-top:14px}.evidence-group{margin:16px 0 24px;overflow:auto}.evidence-group h3{font-size:.95rem;margin:10px 0}.evidence-group table{border-collapse:collapse;width:100%;font-size:.82rem}.evidence-group th,.evidence-group td{text-align:left;border-bottom:1px solid #e5ebf0;padding:8px 9px;white-space:nowrap}.evidence-group th{color:#54677a;background:#f6f9fc}.evidence-group button{font-size:.8rem;padding:3px 6px}.assessment-line{padding:8px 0;border-bottom:1px solid #e5ebf0;line-height:1.5;overflow-wrap:anywhere}.error{color:#b0283a;padding:20px}#more{width:100%;margin-top:10px}a{color:#17669b}@media(max-width:1050px){.index-page{grid-template-columns:240px minmax(0,1fr)}.viewer-layout{grid-template-columns:1fr;gap:18px}.inspection-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px}.inspection-controls h2,.inspection-controls p,.inspection-controls .button-row,.inspection-controls>button{grid-column:1/-1}.inspection-controls h2:not(:first-child){margin-top:12px}.contig-page{padding:18px}.plot-panel{padding:14px}}@media(max-width:650px){.index-page{grid-template-columns:1fr;grid-template-rows:260px minmax(0,1fr)}.contig-sidebar{border-right:0;border-bottom:1px solid #d7e1ea;padding:14px}.selected-contig{height:auto;min-height:0}.contig-sidebar>h1{font-size:1.2rem}.contig-sidebar>p,.contig-sidebar>.methods{display:none}.contig-list{max-height:100px;overflow:auto}.filter-grid{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.filter-grid label{font-size:.8rem;margin:4px 0}.filter-grid select{width:auto;font-size:.8rem}.contig-page{padding:12px}.plot-panel{padding:10px}.track-labels{width:60px}.x-axis,.hover-status{margin-left:60px}.x-axis span:nth-child(2),.x-axis span:nth-child(4){display:none}}@media print{.index-page{display:block;height:auto;overflow:visible}.contig-sidebar{display:none}.selected-contig{height:100vh}.inspection-controls{display:none}.viewer-layout{display:block}.contig-page{padding:0}.plot-panel{border:0}button{display:none}}
 "##;
 
@@ -539,15 +762,16 @@ function badges(c){let b='';
  if(c.chimera_flag)b+='<span class="badge chimera">Possible chimera</span>';
  if(c.repeat_flag)b+='<span class="badge repeat">Repeat circle</span>';
  if(c.repeat_partial)b+='<span class="badge unknown">Repeat search incomplete</span>';
+ if(c.repeat_alignment_count)b+='<span class="badge repeat">'+n(c.repeat_alignment_count)+' repeat alignments · '+n(c.repeat_family_count)+' families</span>';
  if(c.rp_flag)b+='<span class="badge rp">RP circle</span>';
  if(c.circular===null)b+='<span class="badge unknown">Circular status unknown</span>';return b;
 }
 function choose(c){selected=c.index;el('viewer').src='contigs/'+String(c.index).padStart(8,'0')+'.html';document.querySelectorAll('.contig-button').forEach(b=>b.setAttribute('aria-current',String(Number(b.dataset.index)===selected)));}
-function signal(c,f){return f==='all'||f==='gap'&&c.gaps>0||f==='clip'&&(c.clips>0||c.unsupported_junctions>0)||f==='variant'&&variantCount(c)>0||f==='confident'&&confidentCount(c)>0||f==='ambiguous'&&c.ambiguous_variant_sites>0||f==='raw'&&c.raw_variant_flags>0||f==='observed'&&(c.snvs>0||c.small_indels>0)||f==='chimera'&&c.chimera_flag||f==='breakpoint'&&c.breakpoints>0||f==='repeat'&&c.repeat_flag||f==='incomplete'&&c.repeat_partial||f==='rp'&&c.rp_flag||f==='unknown'&&c.circular===null;}
+function signal(c,f){return f==='all'||f==='gap'&&c.gaps>0||f==='clip'&&(c.clips>0||c.unsupported_junctions>0)||f==='variant'&&variantCount(c)>0||f==='confident'&&confidentCount(c)>0||f==='ambiguous'&&c.ambiguous_variant_sites>0||f==='raw'&&c.raw_variant_flags>0||f==='observed'&&(c.snvs>0||c.small_indels>0)||f==='chimera'&&c.chimera_flag||f==='breakpoint'&&c.breakpoints>0||f==='repeat'&&c.repeat_flag||f==='self-repeat'&&c.repeat_alignment_count>0||f==='incomplete'&&c.repeat_partial||f==='rp'&&c.rp_flag||f==='unknown'&&c.circular===null;}
 function render(){let q=el('search').value.toLowerCase(), f=el('signal-filter').value;let rows=all.filter(c=>c.id.toLowerCase().includes(q)&&(!el('flagged').checked||count(c)>0)&&signal(c,f));const s=el('sort').value;rows.sort((a,b)=>s==='name'?a.id.localeCompare(b.id):s==='depth'?b.depth-a.depth||a.index-b.index:s==='length'?b.length-a.length||a.index-b.index:count(b)-count(a)||b.length-a.length||a.index-b.index);el('shown').textContent=n(rows.length)+' of '+n(all.length)+' contigs'+(rows.length>limit?' · showing first '+n(limit):'');el('contig-list').innerHTML=rows.slice(0,limit).map(c=>'<button class="contig-button" data-index="'+c.index+'" aria-current="'+(c.index===selected)+'"><strong>'+esc(c.id)+'</strong><span>'+n(c.length)+' bp · '+c.depth.toFixed(1)+'× · '+(typeof c.gc_fraction==='number'?(100*c.gc_fraction).toFixed(1)+'% GC · ':'')+(c.circular===null?'unknown':c.circular?'circular':'linear')+'</span><span class="badges">'+badges(c)+'</span></button>').join('');el('more').hidden=rows.length<=limit;el('contig-list').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(all[Number(b.dataset.index)]));if(selected<0&&rows.length)choose(rows[0]);}
 el('dataset').textContent=n(meta.input_reads)+' reads · '+n(meta.assembly_bases)+' assembled bases · '+n(all.filter(c=>count(c)>0).length)+' flagged contigs';
 const methods=el('method-details');const policy=document.createElement('p');policy.textContent=meta.coverage_policy||'';methods.appendChild(policy);for(const note of meta.notes||[]){const p=document.createElement('p');p.textContent=note;methods.appendChild(p);}if(typeof meta.paper==='string'&&/^https:\/\//.test(meta.paper)){const a=document.createElement('a');a.href=meta.paper;a.textContent='Paper';a.target='_blank';a.rel='noreferrer';methods.appendChild(a);}const conf=document.createElement('pre');conf.textContent=JSON.stringify(meta.config,null,2);methods.appendChild(conf);
-for(const id of ['search','flagged','signal-filter','sort'])el(id).addEventListener(id==='search'?'input':'change',()=>{if(id==='signal-filter'&&['ambiguous','raw','observed'].includes(el(id).value))el('flagged').checked=false;limit=200;render();});el('more').onclick=()=>{limit+=200;render();};render();if(!all.length)el('shown').textContent='No contigs are available.';
+for(const id of ['search','flagged','signal-filter','sort'])el(id).addEventListener(id==='search'?'input':'change',()=>{if(id==='signal-filter'&&['ambiguous','raw','observed','self-repeat'].includes(el(id).value))el('flagged').checked=false;limit=200;render();});el('more').onclick=()=>{limit+=200;render();};render();if(!all.length)el('shown').textContent='No contigs are available.';
 })();
 "##;
 
@@ -572,7 +796,7 @@ if(confidentFlagCount)badges+='<span class="badge ambiguous">'+n(confidentFlagCo
 if(variants.ambiguous_evidence_sites)badges+='<span class="badge ambiguous">'+n(variants.ambiguous_evidence_sites)+' · '+(confidenceEligible?'Ambiguous mapping evidence':'Mapping confidence unassessed')+'</span>';
 if(chimera.flag)badges+='<span class="badge chimera">Possible chimera</span>';
 if(repeats.flag)badges+='<span class="badge repeat">Repeat-rich circle</span>';
-if(String(repeats.status||'').startsWith('partial:'))badges+='<span class="badge unknown">Repeat search incomplete</span>';
+if(String(repeats.status||'').startsWith('partial:')||repeats.detail_complete===false)badges+='<span class="badge unknown">Repeat search incomplete</span>';
 if(rp.flag)badges+='<span class="badge rp">RP circle · '+n(rp.family_count)+' families</span>';
 if(data.circular_status===null)badges+='<span class="badge unknown">Circular flags not assessed · topology unknown</span>';
 if(!badges)badges='<span class="badge">No screening flag</span>';el('flag-badges').innerHTML=badges;
@@ -582,7 +806,7 @@ function view(a,b){let width=Math.min(len,Math.max(1,b-a));a=Math.max(0,Math.min
 function focus(a,b){let width=Math.max(100,b-a);view((a+b)/2-width*.7,(a+b)/2+width*.7);shell.scrollIntoView({block:'nearest',behavior:'smooth'});}
 function zoom(factor,center=(first+last)/2){const width=last-first, left=(center-first)/width,newWidth=width*factor;view(center-newWidth*left,center+newWidth*(1-left));}
 el('apply').onclick=()=>{const a=Number(el('from').value),b=Number(el('to').value);if(Number.isFinite(a)&&Number.isFinite(b)&&a>=1&&b>=a)view(a-1,b);};el('reset').onclick=()=>view(0,len);el('zoom-in').onclick=()=>zoom(.5);el('zoom-out').onclick=()=>zoom(2);el('pan-left').onclick=()=>view(first-(last-first)*.4,last-(last-first)*.4);el('pan-right').onclick=()=>view(first+(last-first)*.4,last+(last-first)*.4);
-for(const control of document.querySelectorAll('[data-track]'))control.onchange=()=>{const g=svg.querySelector('[data-signal="'+control.dataset.track+'"]');if(g)g.style.display=control.checked?'':'none';};
+for(const control of document.querySelectorAll('[data-track]')){control.onchange=()=>{const g=svg.querySelector('[data-signal="'+control.dataset.track+'"]');if(g)g.style.display=control.checked?'':'none';};control.onchange();}
 function findBin(list,pos){let lo=0,hi=list.length;while(lo<hi){let m=(lo+hi)>>1;if(list[m].end<=pos)lo=m+1;else hi=m;}const b=list[lo];return b&&b.start<=pos&&pos<b.end?b:null;}
 function coordinate(e){const r=shell.getBoundingClientRect();return Math.max(first,Math.min(last,first+(e.clientX-r.left)/r.width*(last-first)));}
 shell.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY>0?1.25:.8,coordinate(e));},{passive:false});
@@ -592,7 +816,7 @@ shell.addEventListener('pointermove',e=>{if(drag){const d=(e.clientX-drag.x)/she
  const pos=Math.min(len-1,Math.floor(coordinate(e))),b=findBin(bins,pos),g=findBin(gcBins,pos),v=findBin(variantBins,pos),cross=el('crosshair');cross.setAttribute('d','M'+(1000*pos/len)+' 0V'+plotHeight);cross.setAttribute('visibility','visible');let text='Base '+n(pos+1);
  if(b)text+='\nDepth bin '+n(b.start+1)+'–'+n(b.end)+': mean '+Number(b.mean_depth||0).toFixed(2)+'×; min–max '+n(b.min_depth)+'–'+n(b.max_depth)+'×';
  if(g)text+='\nGC '+pct(g.gc_fraction)+' in '+n(g.start+1)+'–'+n(g.end)+' ('+n(g.canonical_bases)+' canonical bases)';
- if(b&&b.clipped_reads)text+='\n'+n(b.clipped_reads)+' reads with clipped ends in depth bin';
+ if(el('show-raw-clips').checked&&b&&b.clipped_reads)text+='\nRaw context: '+n(b.clipped_reads)+' reads with endpoints anywhere in this bin (not an exact-site clipping fraction)';
  if(v)text+='\nVariants in display bin: '+n(v.snv_sites)+' SNV sites, '+n(v.indel_sites)+' indel alleles; '+n(Number(v.minority_snvs||0)+Number(v.unsupported_snvs||0)+Number(v.minority_indels||0)+Number(v.unsupported_indels||0))+' raw minority / unsupported; '+n(confidenceEligible?Number(v.mapping_confident_minority_snvs||0)+Number(v.mapping_confident_unsupported_snvs||0)+Number(v.mapping_confident_minority_indels||0)+Number(v.mapping_confident_unsupported_indels||0):0)+' mapping-confident disagreements; '+n(v.ambiguous_evidence_sites)+' ambiguous mapping evidence';
  el('hover-status').textContent=text.replace(/\n/g,' · ');const tip=el('tooltip');tip.textContent=text;tip.hidden=false;const r=shell.getBoundingClientRect();tip.style.left=Math.max(0,Math.min(r.width-270,e.clientX-r.left+12))+'px';tip.style.top=Math.max(0,Math.min(plotHeight-150,e.clientY-r.top+12))+'px';
 });
@@ -624,6 +848,10 @@ function renderEvidence(){
 }
 el('variant-filter').onchange=renderEvidence;renderEvidence();
 let details=[['Whole-contig GC',pct(structure.gc_fraction)+'; denominator is canonical A/C/G/T only.'],['GC display',n(gcBins.length)+' windows on a fixed 0–100% axis; undefined windows are gaps. GC and depth use independent display bins on aligned coordinates.'],['Chimera assessment',chimera.status||'Not assessed'],['Chimera method',chimera.method||'Not assessed'],['Taxonomy','Not assessed. GC or coverage shifts alone do not establish a taxonomic chimera. Multi-copy single-copy-gene screening is also not assessed; RP hits are a separate circle-specific check.'],['Mapping-confidence status',variants.mapping_confidence_status||'Not assessed'],['Mapping-confidence scope',variants.mapping_confidence_scope||'The optional tier requires nonsecondary MAPQ ≥10 votes at callable depth ≥10 to corroborate the raw disagreement.'],['Mapping-confidence note',variants.mapping_confidence_note||'Mapping confidence does not establish an assembly error. Base qualities and strand balance are not filtered.'],['Default variant disagreements',n(flagCount)+' all-retained-mapping minority or unsupported sites or alleles. Secondary and low-MAPQ records remain included. The optional confidence annotation does not suppress these flags.'],['Mapping-confident unsupported',n(confidenceEligible?variants.mapping_confident_unsupported_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_unsupported_indels:0)+' small indels.'],['Mapping-confident minority',n(confidenceEligible?variants.mapping_confident_minority_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_minority_indels:0)+' small indels.'],['All retained mappings','Alignment-record allele evidence includes primary, supplementary and secondary mappings without a MAPQ or base-quality filter. Minority evidence may reflect strain mixture, ambiguous mapping or read error. This is an adaptation of the paper workflow, not a bit-identical anvi’o reproduction.'],['Variant support unit',supportUnit(variants.support_unit||'alignment_records_with_circular_index_copy_deduplication')],['Optional confidence support unit',supportUnit(variants.confident_support_unit||'unique_unconflicted_source_reads')],['Coverage and variant depth','The coverage track counts distinct source-read unions. Variant allele depth counts retained alignment observations, so multiple mappings can increase variant depth above plotted coverage. Circular index-copy-equivalent placements count once.'],['All-mapping observed small variants',n(variants.snv_sites)+' SNV sites; '+n(variants.indel_sites)+' indel alleles. Pale bars include low-depth alternatives.'],['All-mapping reference unsupported',n(variants.unsupported_snvs)+' SNVs; '+n(variants.unsupported_indels)+' small indels.'],['All-mapping reference minority',n(variants.minority_snvs)+' SNVs; '+n(variants.minority_indels)+' small indels.'],['All-mapping variant support rule','Callable depth at least '+n(variants.min_callable_depth||10)+'; reference unsupported means zero reference support, reference minority means reference support below 50%, while ≥50% is reference supported. Small indels are 1–'+n(variants.max_indel_length||50)+' bp. No base-quality filter; repetitive/alternative alignments may be ambiguous.'],['All-mapping callable positions',n(variants.callable_bases)+' bases with callable support; '+n(variants.low_depth_sites)+' observed sites below callable depth; '+n(variants.unassessed_sites)+' ambiguous or unassessed sites.'],['All-mapping unsupported variant rate',Number(variants.unsupported_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.unsupported_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.unsupported_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['All-mapping minority variant rate',Number(variants.minority_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.minority_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.minority_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['Alignment observations and ambiguity','Reference and alternate alleles from different retained alignments of the same read both contribute. Other-allele alignment records contribute to callable depth. Indel alignment records without sufficient anchors are shown separately. Conflicting-read counts describe unique source reads with incompatible placements; they are a separate diagnostic and are not added to the alignment-record denominator. Optional confidence annotations use only unique unconflicted source-read votes.'],['Reference fraction interval','Nominal Wilson 95% intervals describe the observed alignment-record fraction. Alternative mappings from a source read are not independent. These intervals are not calibrated confidence intervals for an assembly error and do not model read error or strain mixture.'],['Mapping-confident gene impact',n((variants.mapping_confident_affected_genes||[]).length)+' predicted genes overlap a mapping-confident disagreement; this remains a candidate signal, not proven loss of function.'],['Mapping-confident potential frameshift genes',n((variants.mapping_confident_frameshift_genes||[]).length)+' genes overlap a mapping-confident non-triplet indel.'],['All-mapping gene impact',n((variants.affected_genes||[]).length)+' predicted genes overlap reference-minority or unsupported variants; predicted overlap does not prove loss of function.'],['All-mapping unsupported-variant genes',n((variants.unsupported_genes||[]).length)+' genes overlap a reference-unsupported site.'],['All-mapping minority-variant genes',n((variants.minority_genes||[]).length)+' genes overlap a reference-minority site.'],['All-mapping potential frameshift genes',n((variants.frameshift_genes||[]).length)+' genes overlap a reference-minority or unsupported indel whose length is not divisible by 3; this is a predicted coding effect, not a proven disrupted gene.'],['Repeat assessment',repeats.status||'Not assessed'],['Repeat-covered fraction',(Number(repeats.repeat_fraction||0)*100).toFixed(2)+'% ('+n(repeats.repeat_bases)+' bp)'],['RP assessment',rp.status||'Not assessed'],['Distinct RP families',n(rp.family_count)],['Circular status',data.circular_status===null?'Unknown; circular flags cannot be established':data.circular_status?'Circular':'Linear'],['Display resolution',bins.length?n(bins.length)+' depth bins. Zoom does not reconstruct within-bin values.':'No depth display bins available.'],['Clipping display','Pale orange spans indicate bins with clipped reads; solid orange ticks identify flagged exact sites, dashed ticks conservative unsupported junctions.'],['Coordinates','Viewer: 1-based inclusive; JSON and TSV: 0-based half-open. Circular deletion ends may exceed contig length in JSON/TSV; this viewer wraps those regions across the origin.'],['Interpretation','Candidate signals. This report does not establish assembly correctness or assess strain phasing.']];el('assessment-details').innerHTML=details.map(([k,v])=>'<div class="assessment-line"><strong>'+esc(k)+': </strong>'+esc(v)+'</div>').join('');
+const repeatPlot=el('repeat-dotplot'),repeatLines=Array.from(repeatPlot.querySelectorAll('.repeat-hit'));
+function filterRepeatPlot(){const minLength=Math.max(0,Number(el('repeat-min-length').value)||0),minIdentity=Math.max(0,Math.min(100,Number(el('repeat-min-identity').value)||0))/100,orientation=el('repeat-orientation').value;let shown=0;for(const line of repeatLines){const visible=Number(line.dataset.alignedBases)>=minLength&&Number(line.dataset.identity)>=minIdentity&&(orientation==='all'||line.dataset.orientation===orientation);line.style.display=visible?'':'none';if(visible)shown++;}el('repeat-visible-count').textContent=n(shown)+' of '+n(repeatLines.length)+' retained alignments shown.';}
+for(const id of ['repeat-min-length','repeat-min-identity'])el(id).addEventListener('input',filterRepeatPlot);el('repeat-orientation').addEventListener('change',filterRepeatPlot);filterRepeatPlot();
+el('save-repeat-svg').onclick=()=>{const copy=repeatPlot.cloneNode(true),ns='http://www.w3.org/2000/svg';copy.setAttribute('viewBox','0 0 640 690');copy.querySelectorAll('.repeat-hit').forEach(line=>{if(line.style.display==='none')line.remove();});for(const [x,color,label] of [[64,'#167d8d','Direct (+)'],[220,'#8753a5','Inverted (−)']]){const line=document.createElementNS(ns,'line');for(const [k,v] of Object.entries({x1:x,y1:650,x2:x+24,y2:650,stroke:color,'stroke-width':3}))line.setAttribute(k,v);copy.appendChild(line);const text=document.createElementNS(ns,'text');text.setAttribute('x',x+32);text.setAttribute('y',654);text.setAttribute('font-family','sans-serif');text.setAttribute('font-size','12');text.textContent=label;copy.appendChild(text);}const caption=document.createElementNS(ns,'text');caption.setAttribute('x','64');caption.setAttribute('y','676');caption.setAttribute('font-family','sans-serif');caption.setAttribute('font-size','11');caption.textContent='Opacity 0.2–1: 80–100% identity (clamped). Dashed diagonal: guide only; not exhaustive.';copy.appendChild(caption);const blob=new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='contig-self-alignment.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 el('save-svg').onclick=()=>{const copy=svg.cloneNode(true);const cross=copy.querySelector('#crosshair');if(cross)cross.remove();const blob=new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='contig-region.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};view(0,len);
 })();
 "##;
@@ -631,6 +859,197 @@ el('save-svg').onclick=()=>{const copy=svg.cloneNode(true);const cross=copy.quer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_dotplot_preserves_direct_and_inverted_geometry_without_identity_hits() {
+        let svg = repeat_dotplot_svg(&json!({"contig":{"length":1000},"repeats":{"alignments":[
+            {"query_start":100,"query_end":300,"target_start":500,"target_end":700,"strand":"+","alignment_length":200,"identity":0.95,"source":"exact","family_id":1},
+            {"query_start":400,"query_end":600,"target_start":100,"target_end":300,"strand":"-","alignment_length":200,"identity":0.9,"source":"seeded","family_id":2},
+            {"query_start":0,"query_end":1000,"target_start":0,"target_end":1000,"strand":"+","alignment_length":1000,"identity":1.0,"source":"exact","family_id":null}
+        ]}}));
+        assert_eq!(svg.matches("class=\"repeat-hit\"").count(), 2);
+        assert!(svg.contains("data-orientation=\"direct\" x1=\"115.200\" y1=\"320.000\" x2=\"217.600\" y2=\"217.600\""));
+        assert!(svg.contains("data-orientation=\"inverted\" x1=\"268.800\" y1=\"422.400\" x2=\"371.200\" y2=\"524.800\""));
+        assert!(svg.contains("stroke=\"#167d8d\" stroke-opacity=\"0.800\""));
+        assert!(svg.contains("stroke=\"#8753a5\" stroke-opacity=\"0.600\""));
+        assert!(svg.contains("Identity guide only; not an alignment"));
+        assert!(svg.contains("stroke-dasharray=\"5 5\""));
+        assert!(svg.contains("95.00% identity; source: exact; family: 1"));
+    }
+
+    #[test]
+    fn repeat_panel_keeps_status_legend_and_controls_outside_plot_and_escapes_details() {
+        let hostile = "<script>alert('repeat')</script>";
+        let data = json!({"contig":{"length":1000},"repeats":{
+            "detail_status":hostile,"detail_complete":false,"search_exhaustive":false,"alignments_truncated":true,
+            "stats":{"alignment_count":1,"family_count":1,"resolved_family_count":0,"unresolved_family_count":1,"max_observed_copy_count":null},
+            "alignments":[{"query_start":10,"query_end":300,"target_start":500,"target_end":790,"strand":"+","alignment_length":290,"identity":0.99,"source":hostile,"family_id":null}],
+            "families":[{"id":1,"repeat_length":290,"min_identity":0.99,"max_identity":0.99,"observed_copy_count":null,"status":hostile,"loci":[{"start":10,"end":300,"strand":hostile}]}]
+        }});
+        let panel = repeat_panel(&data);
+        assert!(!panel.contains("<script>"));
+        assert!(panel.contains("&lt;script&gt;"));
+        assert!(panel.contains("<td>Unresolved</td>"));
+        assert!(!panel.contains("<td>0</td>"));
+        assert!(panel.contains("Alignment detail limit reached"));
+        assert!(panel.contains("Partial detail search"));
+        assert!(panel.contains("Repeat discovery is not exhaustive"));
+        assert!(panel.contains("do not establish biological copy number or an assembly error"));
+        assert!(panel.find("repeat-controls").unwrap() < panel.find("repeat-dotplot").unwrap());
+        for link in [
+            "repeat_alignments.tsv",
+            "repeat_families.tsv",
+            "repeat_summary.tsv",
+        ] {
+            assert!(panel.contains(&format!("../{link}")));
+        }
+        assert!(VIEWER_SCRIPT.contains("minLength"));
+        assert!(VIEWER_SCRIPT.contains("minIdentity"));
+        assert!(VIEWER_SCRIPT.contains("line.dataset.orientation===orientation"));
+        assert!(VIEWER_SCRIPT.contains("contig-self-alignment.svg"));
+    }
+
+    #[test]
+    fn repeat_dotplot_empty_and_invalid_records_have_finite_coordinates() {
+        for length in [0, 1, 1000] {
+            let svg = repeat_dotplot_svg(
+                &json!({"contig":{"length":length},"repeats":{"alignments":[
+                    {"query_start":0,"query_end":0,"target_start":0,"target_end":0,"identity":1.0},
+                    {"query_start":0,"query_end":2000,"target_start":0,"target_end":2000,"identity":0.9},
+                    {"query_start":0,"query_end":1,"target_start":0,"target_end":1,"identity":null}
+                ]}}),
+            );
+            assert!(!svg.contains("NaN"));
+            assert!(!svg.contains("inf"));
+            assert!(!svg.contains("class=\"repeat-hit\""));
+            assert!(svg.contains("No retained off-diagonal alignments"));
+        }
+        let page = index_page(&json!([]), &json!({})).unwrap();
+        assert!(page.contains("Has repeat self-alignments"));
+        assert!(INDEX_SCRIPT.contains("f==='self-repeat'&&c.repeat_alignment_count>0"));
+    }
+
+    #[test]
+    fn report_files_are_identical_across_worker_counts() -> Result<()> {
+        use crate::{
+            dedup::ContigRecord,
+            read_validation::{
+                ContigValidation, DepthBin, PaperClippingEvent, ValidationConfig, ValidationReport,
+            },
+        };
+        use std::collections::BTreeMap;
+
+        fn files(root: &Path) -> Result<BTreeMap<std::path::PathBuf, Vec<u8>>> {
+            fn visit(
+                root: &Path,
+                dir: &Path,
+                result: &mut BTreeMap<std::path::PathBuf, Vec<u8>>,
+            ) -> Result<()> {
+                for entry in fs::read_dir(dir)? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        visit(root, &path, result)?;
+                    } else {
+                        result.insert(path.strip_prefix(root)?.to_owned(), fs::read(path)?);
+                    }
+                }
+                Ok(())
+            }
+            let mut result = BTreeMap::new();
+            visit(root, root, &mut result)?;
+            Ok(result)
+        }
+
+        let contigs: Vec<_> = [8, 3, 19, 0, 11, 2, 5, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| ContigRecord {
+                id: format!("contig_{id:02}<&>"),
+                sequence: b"ACGTGCCN"
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(1000 + index * 137)
+                    .collect(),
+                coverage: 12.0 + index as f64,
+                circular: index % 2 == 0,
+            })
+            .collect();
+        let validation = ValidationReport {
+            input_reads: 42,
+            input_bases: 42000,
+            assembly_bases: contigs.iter().map(|c| c.sequence.len()).sum(),
+            reference_partitions: 1,
+            retained_alignments: 42,
+            secondary_alignments: 2,
+            supplementary_alignments: 1,
+            ambiguous_alignments: 2,
+            aligned_read_target_pairs: 40,
+            alarms_are_confirmed_errors: false,
+            assesses_strain_phasing: false,
+            coverage_policy: "fixture <coverage>".into(),
+            config: ValidationConfig::default(),
+            contigs: contigs
+                .iter()
+                .map(|c| ContigValidation {
+                    id: c.id.clone(),
+                    length: c.sequence.len(),
+                    circular: c.circular,
+                    aligned_bases: c.sequence.len() * 12,
+                    mean_depth: c.coverage,
+                    depth_bins: vec![DepthBin {
+                        start: 0,
+                        end: c.sequence.len(),
+                        mean_depth: c.coverage,
+                        min_depth: 12,
+                        max_depth: 20,
+                        clipped_reads: 12,
+                    }],
+                    zero_coverage_gaps: Vec::new(),
+                    clipping_alarms: Vec::new(),
+                    paper_clipping_events: vec![PaperClippingEvent {
+                        position: 500,
+                        clipped_reads: 12,
+                        depth: 12,
+                        clipping_fraction: 1.0,
+                        flag: true,
+                    }],
+                    large_indels: Vec::new(),
+                })
+                .collect(),
+        };
+        let mut expected = None;
+        for threads in [1, 4] {
+            let out = tempfile::tempdir()?;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()?;
+            pool.install(|| -> Result<()> {
+                let report = super::super::DiagnosticsReport {
+                    schema_version: 1,
+                    software: json!({"test": true}),
+                    paper: "fixture".into(),
+                    notes: vec!["fixture <note>".into()],
+                    validation: validation.clone(),
+                    circular_status: contigs.iter().map(|c| Some(c.circular)).collect(),
+                    repeats: Vec::new(),
+                    rp: Vec::new(),
+                    gene_counts: vec![3; contigs.len()],
+                    variants: Vec::new(),
+                    structure: super::super::structure::assess(&contigs, &validation),
+                };
+                write_report(out.path(), &report)
+            })?;
+            let actual = files(out.path())?;
+            assert_eq!(actual.len(), contigs.len() + 4);
+            if let Some(expected) = &expected {
+                assert_eq!(&actual, expected);
+            } else {
+                expected = Some(actual);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn names_and_embedded_json_cannot_close_html_elements() {
@@ -683,21 +1102,38 @@ mod tests {
 
     #[test]
     fn clipping_track_distinguishes_bin_support_from_exact_flags() {
-        let svg = signal_svg(&json!({"contig":{
+        let data = json!({"contig":{
             "length":1000,
-            "depth_bins":[{"start":0,"end":100,"clipped_reads":2}],
+            "depth_bins":[{"start":0,"end":100,"clipped_reads":2},
+                          {"start":100,"end":200,"clipped_reads":34}],
             "paper_clipping_events":[
                 {"position":250,"clipped_reads":11,"flag":true},
                 {"position":750,"clipped_reads":2,"flag":false}
             ],
             "clipping_alarms":[{"position":900,"clipped_reads":50}]
-        }}));
-        assert!(svg.contains("opacity=\"0.2\""));
+        }});
+        let svg = signal_svg(&data);
+        let raw = svg.split("data-signal=\"clip-context\"").nth(1).unwrap();
+        let (raw, warnings) = raw.split_once("</g><g data-signal=\"clips\"").unwrap();
+        assert!(raw.starts_with(" style=\"display:none\""));
+        assert!(raw.contains("Raw context only: 2 distinct reads"));
+        assert!(raw.contains("Raw context only: 34 distinct reads"));
+        assert!(
+            !warnings
+                .split("data-signal=\"chimera\"")
+                .next()
+                .unwrap()
+                .contains("display:none")
+        );
         assert!(svg.contains("M250.000 345V370"));
         assert!(!svg.contains("M750.000 345V370"));
         assert!(svg.contains("M900.000 345V370"));
         assert!(svg.contains("stroke-dasharray=\"3 2\""));
         assert!(svg.contains("Conservative unsupported junction at 901"));
+        let page = contig_page(&data).unwrap();
+        assert!(page.contains("data-track=\"clips\" checked"));
+        assert!(page.contains("data-track=\"clip-context\"><span"));
+        assert!(page.contains("at least 11 distinct aligned reads"));
     }
 
     #[test]

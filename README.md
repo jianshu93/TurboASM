@@ -188,6 +188,41 @@ Open `diagnostics/report.html` in a browser. Keep its `contigs` and `assets`
 subdirectories beside it when copying the report. No server, Python, external mapper or internet
 connection is needed. Use `--nanopore` for nanopore read-mapping parameters.
 
+Read mapping runs in parallel through the in-process Rust mapper. All contigs
+share one reference index, with known circles doubled, and every input file is
+streamed once in batches targeting 64 MiB (at most 8,192 reads). This permits
+global primary/secondary ranking without repeated decompression and mapping
+passes. Coordinate-bin variant/coverage processing and per-contig HTML generation
+also use the requested workers; output order is deterministic. Mapping progress
+is logged at most every 30 seconds, with detailed read counts at `DEBUG`.
+Stage timings separate mapping, evidence processing and report generation.
+`--memory-gb` is a scratch-buffering hint; diagnostics has no hard RAM limit.
+The complete reference index, concurrent workers and retained report data can
+consume substantially more RAM than the former partitioned implementation.
+
+Repeat measurements cover linear and circular contigs, without an external
+reference genome. For the selected contig, a self-alignment dotplot shows direct
+and inverted matches with coordinates, lengths and identities; controls filter
+the displayed alignments and export the plot as SVG. Summary statistics describe
+retained, deduplicated representative alignments. Repeat-family tables report
+distinct observed loci and their orientation. Their copy counts describe the
+assembled sequence; they do not establish biological copy number or an assembly
+error. Overlapping/tandem or inconsistent groups can have unresolved counts.
+Short exact repeat loci can be projected through longer exact matches to recover
+nested families; those families are labelled with their inferred evidence.
+The short-circle repeat flag remains a separate screening result.
+
+`repeat_summary.tsv` contains one row per contig, `repeat_alignments.tsv` the
+retained off-diagonal matches, and `repeat_families.tsv` one row per reported
+family locus. Coordinates are zero-based and half-open; identity is a fraction
+from 0 to 1. Exact matching and seeded self-alignment run in parallel across
+contigs. Work and detail limits prevent repetitive sequences from generating
+quadratically many records; incomplete searches and truncated details are
+explicitly labelled in the report and tables. A negative search does not prove
+that a contig has no repeats. Family length is the longest retained alignment,
+including gap columns, rather than an inferred tandem-repeat period. The JSON
+report schema is version 5.
+
 Automatic ribosomal-protein detection calls
 [the FragGeneScanRs library](https://gitlab.com/Jianshu_Zhao/fraggenescanrs)
 directly in memory, using its embedded `complete` training model. It launches no
@@ -219,6 +254,12 @@ The report follows the screening ideas in
   1,000 bp**. Display binning does not determine these intervals.
 - Clipping evidence records read-end positions and distinguishes exact-site
   clipping from the conservative alarms requiring no spanning-read rescue.
+  By default, the plot shows only these warnings: exact-site flags require
+  **100% clipping with at least 11 distinct aligned reads**, excluding the
+  terminal 100 bp of linear references. This is slightly stricter than the
+  paper's stated minimum of 10× coverage. The optional **Raw clipped-read
+  endpoints (context)** checkbox reveals faint gray bins; these pool endpoints
+  at different positions and do not represent a site-specific clipping fraction.
 - GC tracks show **G+C / A+C+G+T**, excluding ambiguous bases, in windows
   targeting 1 kb (at most 2,000 display bins per contig). Hover and zoom compare
   GC with depth, clipping and zero-coverage intervals at the same coordinates.
@@ -231,8 +272,8 @@ The report follows the screening ideas in
 - The optional **mapping-confident subset** uses at least 10 unique unconflicted
   source reads backed by nonsecondary MAPQ ≥10 placements corroborating the
   paper-style category. It never replaces or removes secondary support from the
-  default statistics. With multiple reference panels this extra tier is explicitly
-  unassessed; panel-local counts remain inspectable. Neither tier proves an error.
+  default statistics. All references share one index for globally ranked mapping
+  labels and MAPQ. Neither tier proves an error.
 - `small_variants.tsv` contains every observed variant and gene overlap;
   HTML/JSON retain bounded examples and display bins. Variant depth counts
   alignment records; coverage counts distinct-source-read unions, so their depths
@@ -250,7 +291,9 @@ The report follows the screening ideas in
   do not establish a chimera, and an unflagged contig is not certified correct.
 - Repeat-rich circles are **shorter than 50 kb**, with **more than 70%** repeat
   coverage from off-diagonal self-alignments of **more than 200 bp** and
-  **at least 80%** identity.
+  **at least 80%** identity. Measurements and dotplots are also reported for
+  linear contigs and larger circles; those do not receive this circle-specific
+  flag.
 - RP circles are **shorter than 500 kb** and contain **at least three distinct
   RP families**. Multiple copies of one family count once.
 
@@ -262,19 +305,20 @@ index/chain defaults are used without the former occurrence cap or `NO_LJOIN`
 override. In-process DNA is available for secondary records, serving the role of
 `--secondary-seq`. HiFi uses `map-hifi`; ONT uses `map-ont` as an extension.
 
-Remaining adaptations are explicit: equivalent circular-index copies are removed,
-coverage unions each source read's aligned bases, and references are partitioned
-to bound memory. Secondary ranking is panel-local with multiple partitions,
-unlike the paper's single-index ranking. The Rust mapper does not guarantee
+Remaining adaptations are explicit: equivalent circular-index copies are removed
+and coverage unions each source read's aligned bases. Primary/secondary ranking
+uses the complete assembly in one index. Results can differ from earlier
+partitioned diagnostic runs because those ranked alignments within each panel.
+The Rust mapper does not guarantee
 bit-identical minimap2 v2.28 alignments or anvi'o statistics.
 
 Rust seeded self-alignment differs in repeat
 sensitivity from BLAST, and FragGeneScanRs can predict different genes from
 Prodigal. Exact direct/inverted repeats use a suffix array; a work cap bounds
 the imperfect self-alignment fallback, and incomplete searches are labelled
-explicitly. The report records these choices. `--memory-gb` plans mapping/scratch
-allocations; contig sequences and report metadata also occupy RAM, so it is not
-a hard process limit. Diagnostics run only when explicitly requested.
+explicitly. The report records these choices. `--memory-gb` tunes scratch
+buffering; it does not split the reference index or impose a hard process limit.
+Diagnostics run only when explicitly requested.
 
 ## Accuracy
 A few common errors assemblers may have are computed and compared with other assemblers using the HADs dataset.
