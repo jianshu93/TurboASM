@@ -200,6 +200,12 @@ Stage timings separate mapping, evidence processing and report generation.
 The complete reference index, concurrent workers and retained report data can
 consume substantially more RAM than the former partitioned implementation.
 
+**Save current SVG** exports the selected contig region and enabled tracks with
+axis lines, ticks, numeric tick labels and axis titles. Coverage, GC and variant
+counts retain their separate scales. **Save repeat SVG** includes both axes and
+their units, tick marks and labels, contig title and legend while preserving the
+repeat filters. Both exports are standalone vector images.
+
 Repeat measurements cover linear and circular contigs, without an external
 reference genome. For the selected contig, a self-alignment dotplot shows direct
 and inverted matches with coordinates, lengths and identities; controls filter
