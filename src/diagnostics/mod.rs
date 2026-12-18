@@ -2,6 +2,8 @@
 mod html;
 mod repeats;
 pub mod rp;
+mod structure;
+pub(crate) mod variants;
 
 use crate::{
     dedup::ContigRecord,
@@ -41,6 +43,9 @@ pub struct DiagnosticsReport {
     pub circular_status: Vec<Option<bool>>,
     pub repeats: Vec<RepeatAssessment>,
     pub rp: Vec<rp::RpAssessment>,
+    pub gene_counts: Vec<usize>,
+    pub variants: Vec<variants::VariantAssessment>,
+    pub structure: Vec<structure::StructureAssessment>,
 }
 
 fn topology(value: &str) -> Result<bool> {
@@ -236,6 +241,26 @@ fn load_contigs(
     Ok((records, status))
 }
 
+fn write_genes(
+    out: &Path,
+    contigs: &[ContigRecord],
+    genes: &[Vec<rp::GeneAnnotation>],
+) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(out.join("genes.tsv"))?);
+    writeln!(writer, "contig\tgene_id\tstart\tend\tstrand\twindow_edge")?;
+    for (contig, annotations) in contigs.iter().zip(genes) {
+        for gene in annotations {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                contig.id, gene.id, gene.start, gene.end, gene.strand, gene.window_edge
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 pub fn run(config: &DiagnosticsConfig) -> Result<()> {
     ensure!(
         config.threads > 0 && config.memory_gb > 0 && config.memory_gb <= 1024,
@@ -271,18 +296,18 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
     let started = Instant::now();
     let report = pool.install(|| -> Result<DiagnosticsReport> {
         log::info!("Diagnosing {} contigs; {} have known circular status", contigs.len(), circular_status.iter().filter(|s| s.is_some()).count());
-        // Check RP models and annotate eligible circles before mapping reads.
-        let rp = rp::assess(&contigs, &rp::RpConfig { threads: config.threads, models: config.rp_models.clone() }, scratch.path())?;
+        log::info!("Predicting genes for variant impact and screening ribosomal-protein circles");
+        let annotation = rp::assess_with_genes(&contigs, &rp::RpConfig { threads: config.threads, models: config.rp_models.clone() }, scratch.path())?;
+        write_genes(&config.out_dir, &contigs, &annotation.genes)?;
+        let gene_counts: Vec<_> = annotation.genes.iter().map(Vec::len).collect();
+        log::info!("Annotated {} genes across {} contigs", gene_counts.iter().sum::<usize>(), contigs.len());
+        let rp = annotation.rp;
         let repeats = repeats::assess(&contigs)?;
-        let validation_config = ValidationConfig {
-            nanopore: config.nanopore, memory_gb: config.memory_gb,
-            min_identity: 0.0, min_alignment: 0, clip_overhang: 1,
-            clip_tolerance: 0, min_clip_reads: 11,
-            ..ValidationConfig::default()
-        };
-        let validation = read_validation::validate_fastx(&contigs, &config.inputs, &validation_config, scratch.path())?;
+        let validation_config = ValidationConfig::paper_diagnostics(config.nanopore, config.memory_gb);
+        let (validation, variants) = read_validation::validate_fastx_with_variants(&contigs, &config.inputs, &validation_config, scratch.path(), &config.out_dir, &annotation.genes)?;
+        let structure = structure::assess(&contigs, &validation);
         Ok(DiagnosticsReport {
-            schema_version: 1,
+            schema_version: 4,
             software: serde_json::json!({
                 "turboasm": env!("CARGO_PKG_VERSION"),
                 "hmmer_pure_rs": "0.10.0",
@@ -292,6 +317,9 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "frag_gene_scan_rs_revision": "7bb6708a22786d9840d5f249993ae60cd15b7dd8",
                 "frag_gene_scan_rs_mode": "in-process library; embedded complete training model",
                 "rp_models": config.rp_models.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "bundled resources/rp/ribosomal.hmm.gz; see resources/rp/provenance.json".into()),
+                "diagnostic_alignment_profile": if config.nanopore { "map-ont -p 1 -N 5; ONT extension" } else { "map-hifi -p 1 -N 5 --secondary-seq equivalent" },
+                "variant_support_policy": "all retained primary, secondary and supplementary alignment observations; no MAPQ/primary-only gate in paper-style counts",
+                "default_variant_view": "all-retained-alignments; mapping-confident subset is optional",
                 "bundled_rp_provenance": serde_json::from_str::<serde_json::Value>(include_str!("../../resources/rp/provenance.json"))?,
             }),
             paper: "https://www.nature.com/articles/s41587-025-02971-8".into(),
@@ -299,14 +327,23 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "Screening flags identify regions to inspect; they do not establish assembly errors or strain phasing accuracy.".into(),
                 "Coordinates in JSON/TSV are zero-based, half-open; the HTML shows one-based positions.".into(),
                 "Coverage uses CIGAR M/= /X bases, unioned per source read and contig across retained primary, supplementary and secondary mappings; deletions do not provide base coverage. No additional identity, length or MAPQ filter is applied.".into(),
-                "Bounded reference panels and retained alternative mappings differ from the paper's single minimap2 -p1 mapping. These are paper-inspired diagnostics, not a bit-identical reproduction of anvi'o statistics.".into(),
+                "Diagnostics use native preset defaults with secondary score ratio 1.0 and at most five secondaries, matching the paper's -p 1 and default -N 5, including native near-score exceptions. The forced 512-occurrence index cap and NO_LJOIN override are removed. Secondary sequence is available in memory, equivalent in purpose to --secondary-seq. ONT uses map-ont as an extension beyond the paper's HiFi benchmark.".into(),
                 "Known circular references are doubled, projected modulo length and deduplicated; artificial reference-end clipping is suppressed. Unknown topology is mapped linearly and cannot establish either circular flag.".into(),
                 "Zero-coverage flags require an exact interval strictly longer than 1000 bp. Display bins never determine the flags.".into(),
                 "Exact-site clipping flags require >10 distinct aligned reads and clipped/depth >=1 at the aligned base; first/last 100 bp of linear references are excluded. Low-support clipping remains visible in display bins. Conservative no-spanning-read alarms are reported separately.".into(),
                 "Repeat-rich circles: length <50000 bp, repeat union >70%, off-diagonal alignments >200 bp and >=80% identity. Rust seeded self-alignment differs in sensitivity from the paper's BLAST search.".into(),
                 "Exact direct/inverted suffix-array matches establish a repeat-coverage lower bound. Imperfect self-alignment is skipped when exact matches already establish a positive flag or a conservative anchor-work bound exceeds 500000. Work-capped negative results are explicitly incomplete, not clean assessments.".into(),
                 "RP circles: length <500000 bp and >=3 distinct ribosomal-protein families, predicted with FragGeneScanRs and searched with hmmer-pure-rs. Gene-caller differences from the paper's Prodigal can change calls.".into(),
-            ], validation, circular_status, repeats, rp,
+                "GC fractions count G+C over canonical A/C/G/T only; ambiguous bases are excluded. Display windows target 1 kb and are capped at 2000 bins per contig.".into(),
+                "Paper-style variants count every retained primary, secondary and supplementary alignment observation, including MAPQ 0. Secondary reference support is preserved even if another placement of the same source read disagrees. Only artificial circular-index copies of an equivalent placement are deduplicated. At least 10 alignment observations are required; zero reference support is unsupported, nonzero but <50% is minority. No base-quality, MAPQ or primary-only gate applies to these counts.".into(),
+                "Small indels are 1–50 bp and normalized across equivalent repeat placements. Reference support requires both flanking anchors in a single aligned block; alternate support also requires aligned anchors at the normalized locus. Missing anchors and conflicting/compound placements are unassessed. Other clean alleles contribute to callable depth separately from the displayed alternate allele. Assembly-length rates and callable-base SNV rates have separate denominators.".into(),
+                "The default view uses all-retained-alignment support. The optional mapping-confident subset separately requires at least 10 unique unconflicted source reads backed by nonsecondary MAPQ >=10 placements corroborating the paper-style category. It never removes secondary reference support from paper-style counts. This additional tier is not a paper-defined filter or calibrated error probability, and is unassessed with multiple reference partitions.".into(),
+                "Coverage/clipping use distinct-source-read unions; variant depth counts alignment observations and may differ from plotted coverage. Circular-copy deduplication and bounded reference partitions remain adaptations. With multiple partitions, secondary ranking is panel-local rather than the paper's single-index global ranking. The Rust mapper does not guarantee bit-identical minimap2 v2.28 alignments.".into(),
+                "All observed small variants are streamed to small_variants.tsv; JSON/HTML retain bounded examples (prioritizing paper-style minority/unsupported sites with mapping-confidence annotations) and per-contig bins, including separate low-depth/conflict status. A circular deletion's exclusive end is unwrapped and can exceed contig length when wraps_origin is true. Gene IDs are local to a contig and resolve through genes.tsv. Gene overlap and non-triplet indel length indicate potential impact, not verified loss of function.".into(),
+                "FragGeneScanRs gene-impact annotation covers all contigs. Contigs over 1 MiB use <=1 MiB windows with 16 kb overlap on each side and midpoint ownership; unusually long genes and boundary predictions may be incomplete. RP-eligible circles remain whole, preserving their original annotation policy.".into(),
+                "Structural indel markers require >150 bp, following Figure 2; they are read evidence, not standalone confirmed errors.".into(),
+                "Chimeric-contig screening combines read-support breakpoints with flanking GC/coverage discontinuities. Its thresholds are an explicit heuristic inspired by Figure 2, not the paper's taxonomic classification. Taxonomy and single-copy-marker duplication are not assessed; no flag does not establish absence of a chimera.".into(),
+            ], validation, circular_status, repeats, rp, gene_counts, variants, structure,
         })
     })?;
     let mut json = BufWriter::new(File::create(config.out_dir.join("report.json"))?);
@@ -315,12 +352,12 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
     let mut summary = BufWriter::new(File::create(config.out_dir.join("summary.tsv"))?);
     writeln!(
         summary,
-        "contig\tlength\tcircular\tmean_depth\tzero_gaps_gt_1kb\texact_clipping_flags\tconservative_clipping_alarms\trepeat_fraction\trepeat_rich_circle\trp_families\trp_circle"
+        "contig\tlength\tcircular\tmean_depth\tzero_gaps_gt_1kb\texact_clipping_flags\tconservative_clipping_alarms\trepeat_fraction\trepeat_rich_circle\trp_families\trp_circle\tgc_fraction\tsnv_sites\tindel_sites\tunsupported_snvs\tminority_snvs\tunsupported_indels\tminority_indels\tcallable_bases\taffected_genes\tpossible_chimera\tstructural_candidates\tmapping_confident_unsupported_snvs\tmapping_confident_minority_snvs\tmapping_confident_unsupported_indels\tmapping_confident_minority_indels\tbaseline_variant_evidence_not_mapping_confident\tmapping_confidence_status"
     )?;
     for (i, c) in report.validation.contigs.iter().enumerate() {
         writeln!(
             summary,
-            "{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             c.id,
             c.length,
             report.circular_status[i].map_or("unknown", |v| if v { "true" } else { "false" }),
@@ -331,7 +368,26 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
             report.repeats[i].repeat_fraction,
             report.repeats[i].flag,
             report.rp[i].family_count,
-            report.rp[i].flag
+            report.rp[i].flag,
+            report.structure[i]
+                .gc_fraction
+                .map_or_else(|| "NA".into(), |v| format!("{v:.6}")),
+            report.variants[i].snv_sites,
+            report.variants[i].indel_sites,
+            report.variants[i].unsupported_snvs,
+            report.variants[i].minority_snvs,
+            report.variants[i].unsupported_indels,
+            report.variants[i].minority_indels,
+            report.variants[i].callable_bases,
+            report.variants[i].affected_genes.len(),
+            report.structure[i].chimera.flag,
+            report.structure[i].chimera.candidates.len(),
+            report.variants[i].mapping_confident_unsupported_snvs,
+            report.variants[i].mapping_confident_minority_snvs,
+            report.variants[i].mapping_confident_unsupported_indels,
+            report.variants[i].mapping_confident_minority_indels,
+            report.variants[i].ambiguous_evidence_sites,
+            report.variants[i].mapping_confidence_status
         )?;
     }
     summary.flush()?;

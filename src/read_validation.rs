@@ -42,6 +42,15 @@ pub struct ValidationConfig {
     pub min_clip_reads: usize,
     pub min_zero_gap: usize,
     pub large_indel: usize,
+    /// Use the native HiFi/ONT mapping preset without the historical index cap,
+    /// no-long-join flag, or ONT window override. Secondary settings follow below.
+    pub paper_mapping: bool,
+    /// Minimum secondary/parent score ratio passed to the mapper. Zero retains
+    /// the historical broad structural-validation policy; diagnostics uses 1.
+    /// The mapper also retains native near-score exceptions.
+    pub secondary_score_ratio: f32,
+    /// Secondary cap per query. Standalone diagnostics follows native `-N 5`.
+    pub max_secondary_alignments: i32,
 }
 impl Default for ValidationConfig {
     fn default() -> Self {
@@ -56,6 +65,31 @@ impl Default for ValidationConfig {
             min_clip_reads: 10,
             min_zero_gap: 1000,
             large_indel: 1000,
+            paper_mapping: false,
+            secondary_score_ratio: 0.0,
+            max_secondary_alignments: 64,
+        }
+    }
+}
+
+impl ValidationConfig {
+    /// Read-support diagnostic thresholds with the paper's `-p 1` secondary
+    /// ratio and minimap2's default five-secondary cap. Circular projection and
+    /// per-source-read coverage union remain explicit adaptations in the report.
+    pub(crate) fn paper_diagnostics(nanopore: bool, memory_gb: usize) -> Self {
+        Self {
+            nanopore,
+            memory_gb,
+            min_identity: 0.0,
+            min_alignment: 0,
+            clip_overhang: 1,
+            clip_tolerance: 0,
+            min_clip_reads: 11,
+            large_indel: 151,
+            paper_mapping: true,
+            secondary_score_ratio: 1.0,
+            max_secondary_alignments: 5,
+            ..Self::default()
         }
     }
 }
@@ -402,6 +436,7 @@ struct Evidence {
     intervals: Vec<(usize, usize, bool)>,
     bridges: Vec<(usize, usize, bool)>,
     events: Vec<Event>,
+    variants: Option<crate::diagnostics::variants::QueryEvidence>,
 }
 struct QueryEvidence {
     targets: Vec<Evidence>,
@@ -418,11 +453,22 @@ fn query_evidence(
     begin: usize,
     end: usize,
     c: &ValidationConfig,
+    collect_variants: bool,
 ) -> QueryEvidence {
     let result = mapper.map_seq(&format!("qc_read_{query_id:020}"), sequence);
-    mapping_evidence(query_id, sequence, contigs, begin, end, c, result.mappings)
+    mapping_evidence_impl(
+        query_id,
+        sequence,
+        contigs,
+        begin,
+        end,
+        c,
+        result.mappings,
+        collect_variants,
+    )
 }
 
+#[cfg(test)]
 fn mapping_evidence(
     query_id: usize,
     sequence: &[u8],
@@ -431,6 +477,19 @@ fn mapping_evidence(
     end: usize,
     c: &ValidationConfig,
     mappings: impl IntoIterator<Item = Mapping>,
+) -> QueryEvidence {
+    mapping_evidence_impl(query_id, sequence, contigs, begin, end, c, mappings, false)
+}
+
+fn mapping_evidence_impl(
+    query_id: usize,
+    sequence: &[u8],
+    contigs: &[&ContigRecord],
+    begin: usize,
+    end: usize,
+    c: &ValidationConfig,
+    mappings: impl IntoIterator<Item = Mapping>,
+    collect_variants: bool,
 ) -> QueryEvidence {
     let mut targets: HashMap<usize, Evidence> = HashMap::new();
     let (mut alignments, mut secondary, mut supplementary, mut ambiguous_count) = (0, 0, 0, 0);
@@ -534,7 +593,11 @@ fn mapping_evidence(
             intervals: Vec::new(),
             bridges: Vec::new(),
             events: Vec::new(),
+            variants: collect_variants.then(Default::default),
         });
+        if let Some(variants) = &mut evidence.variants {
+            variants.add_mapping(sequence, &contig.sequence, contig.circular, &m);
+        }
         for (start, end) in blocks {
             evidence.intervals.push((start, end, ambiguous));
             if !contig.circular {
@@ -1188,7 +1251,47 @@ pub fn validate_fastx(
         "validation requires at least one reads file"
     );
     let references: Vec<_> = contigs.iter().collect();
-    validate_source(&references, ReadSource::Fastx(inputs), c, scratch)
+    validate_source(&references, ReadSource::Fastx(inputs), c, scratch, None)
+}
+
+/// Collect small-variant evidence from the same retained alignments as coverage.
+/// Used only by standalone diagnostics; assembly validation retains its existing
+/// structural-only path and does not allocate variant scratch.
+pub(crate) fn validate_fastx_with_variants(
+    contigs: &[ContigRecord],
+    inputs: &[PathBuf],
+    c: &ValidationConfig,
+    scratch: &Path,
+    out_dir: &Path,
+    genes: &[Vec<crate::diagnostics::rp::GeneAnnotation>],
+) -> Result<(
+    ValidationReport,
+    Vec<crate::diagnostics::variants::VariantAssessment>,
+)> {
+    ensure!(
+        !inputs.is_empty(),
+        "validation requires at least one reads file"
+    );
+    let references: Vec<_> = contigs.iter().collect();
+    let mut variants = crate::diagnostics::variants::VariantSpools::new(
+        scratch,
+        out_dir,
+        &references,
+        c.memory_gb,
+    )?;
+    let report = validate_source(
+        &references,
+        ReadSource::Fastx(inputs),
+        c,
+        scratch,
+        Some(&mut variants),
+    )?;
+    // Panel-local primary/MAPQ labels cannot establish global mapping confidence.
+    // Preserve the raw evidence, but do not promote it across multiple panels.
+    variants.set_mapping_confidence_eligible(report.reference_partitions <= 1);
+    log::info!("Summarizing read-supported SNVs and small indels");
+    let assessments = variants.finish(&references, genes)?;
+    Ok((report, assessments))
 }
 
 pub fn validate_assembly(
@@ -1209,7 +1312,33 @@ pub fn validate_assembly_refs(
     c: &ValidationConfig,
     scratch: &Path,
 ) -> Result<ValidationReport> {
-    validate_source(contigs, ReadSource::Store(store), c, scratch)
+    validate_source(contigs, ReadSource::Store(store), c, scratch, None)
+}
+
+/// Share the mapper configuration with admission regressions so they exercise
+/// the production filtering path rather than a separate hand-written policy.
+fn validation_mapper(targets: Vec<(String, Vec<u8>)>, c: &ValidationConfig) -> Result<Aligner> {
+    let preset = if c.nanopore {
+        Preset::MapOnt
+    } else {
+        Preset::MapHifi
+    };
+    let mut builder = Aligner::builder(preset).cigar(true);
+    if !c.paper_mapping {
+        builder = builder.index_max_occ(512);
+        if c.nanopore {
+            builder = builder.k(15).w(11);
+        }
+    }
+    let mut mapper = builder.from_seqs(targets)?;
+    let options = mapper.options_mut();
+    if !c.paper_mapping {
+        options.flags.insert(AlignFlags::NO_LJOIN);
+        options.flags.remove(AlignFlags::NO_DUAL);
+    }
+    options.filtering.best_n = c.max_secondary_alignments;
+    options.filtering.pri_ratio = c.secondary_score_ratio;
+    Ok(mapper)
 }
 
 fn validate_source(
@@ -1217,13 +1346,18 @@ fn validate_source(
     source: ReadSource<'_>,
     c: &ValidationConfig,
     scratch: &Path,
+    mut variants: Option<&mut crate::diagnostics::variants::VariantSpools>,
 ) -> Result<ValidationReport> {
     ensure!(
         c.memory_gb > 0 && c.memory_gb <= 1024 && c.batch_bases > 0,
         "validation resource budgets must be positive"
     );
     ensure!(
-        c.min_identity.is_finite() && (0.0..=1.0).contains(&c.min_identity),
+        c.min_identity.is_finite()
+            && (0.0..=1.0).contains(&c.min_identity)
+            && c.secondary_score_ratio.is_finite()
+            && (0.0..=1.0).contains(&c.secondary_score_ratio)
+            && c.max_secondary_alignments >= 0,
         "invalid validation alignment criteria"
     );
     ensure!(
@@ -1255,14 +1389,26 @@ fn validate_source(
         aligned_read_target_pairs: 0,
         alarms_are_confirmed_errors: false,
         assesses_strain_phasing: false,
-        coverage_policy: "Exact CIGAR M/=/X-aligned bases from all retained qualifying mappings, unioned per source-read/target. Conservative clipping alarms require independent read evidence and bridge rescue. Paper-inspired clipping uses exact aligned-side clip positions and distinct-read depth, excludes linear terminal 100 bp and artificial circular-copy ends, and retains only sites with depth > 10 and clipping fraction >= 1; all clipped-read counts remain summarized in display bins. This is not an exact reproduction of alignment-record pileups. Alarms are not confirmed assembly errors".into(),
+        coverage_policy: format!(
+            "Exact CIGAR M/=/X-aligned bases from all retained qualifying mappings, unioned per source-read/target. Conservative clipping alarms require independent read evidence and bridge rescue. Paper-inspired clipping uses exact aligned-side clip positions and distinct-read depth, excludes linear terminal 100 bp and artificial circular-copy ends, and retains only sites with depth > 10 and clipping fraction >= 1; all clipped-read counts remain summarized in display bins. This is not an exact reproduction of alignment-record pileups. Alarms are not confirmed assembly errors. Mapper secondary/parent score ratio: {}; secondary cap: {}. The mapper retains its native near-score exceptions. Primary labels and MAPQ are local to each reference partition, not globally ranked across partitions",
+            c.secondary_score_ratio, c.max_secondary_alignments
+        ),
         config: c.clone(),
-        contigs: contigs.iter().map(|r| ContigValidation {
-            id: r.id.clone(), length: r.sequence.len(), circular: r.circular,
-            aligned_bases: 0, mean_depth: 0.0, depth_bins: Vec::new(),
-            zero_coverage_gaps: Vec::new(), clipping_alarms: Vec::new(),
-            paper_clipping_events: Vec::new(), large_indels: Vec::new(),
-        }).collect(),
+        contigs: contigs
+            .iter()
+            .map(|r| ContigValidation {
+                id: r.id.clone(),
+                length: r.sequence.len(),
+                circular: r.circular,
+                aligned_bases: 0,
+                mean_depth: 0.0,
+                depth_bins: Vec::new(),
+                zero_coverage_gaps: Vec::new(),
+                clipping_alarms: Vec::new(),
+                paper_clipping_events: Vec::new(),
+                large_indels: Vec::new(),
+            })
+            .collect(),
     };
     let mut source_stats: Option<SourceStats> = None;
     let mut begin = 0;
@@ -1313,27 +1459,23 @@ fn validate_source(
         }
         let mut spools = Spools::new(temporary.path(), bins.len());
         if reference_bases > 0 {
-            let preset = if c.nanopore {
-                Preset::MapOnt
-            } else {
-                Preset::MapHifi
-            };
-            let mut builder = Aligner::builder(preset).cigar(true).index_max_occ(512);
-            if c.nanopore {
-                builder = builder.k(15).w(11);
-            }
-            let mut mapper = builder.from_seqs(targets)?;
-            let options = mapper.options_mut();
-            options.flags.insert(AlignFlags::NO_LJOIN);
-            options.flags.remove(AlignFlags::NO_DUAL);
-            options.filtering.best_n = 64;
-            options.filtering.pri_ratio = 0.0;
+            let mapper = validation_mapper(targets, c)?;
+            let collect_variants = variants.is_some();
             let stats = source.for_each_batch(c, |first, batch| {
                 let evidence: Vec<_> = batch
                     .par_iter()
                     .enumerate()
                     .map(|(local, sequence)| {
-                        query_evidence(&mapper, first + local, sequence, contigs, begin, end, c)
+                        query_evidence(
+                            &mapper,
+                            first + local,
+                            sequence,
+                            contigs,
+                            begin,
+                            end,
+                            c,
+                            collect_variants,
+                        )
                     })
                     .collect();
                 for (local, result) in evidence.into_iter().enumerate() {
@@ -1343,6 +1485,11 @@ fn validate_source(
                     report.ambiguous_alignments += result.ambiguous as u64;
                     report.aligned_read_target_pairs += result.targets.len() as u64;
                     for target in result.targets {
+                        if let (Some(spools), Some(evidence)) =
+                            (variants.as_deref_mut(), target.variants.as_ref())
+                        {
+                            spools.deposit(first + local, target.target, evidence)?;
+                        }
                         let offset = offsets[target.target - begin];
                         let length = contigs[target.target].sequence.len();
                         let halo = 2 * c.clip_tolerance;
@@ -1571,6 +1718,290 @@ mod tests {
             64 * 1024 * 1024,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn diagnostic_secondary_admission_drops_weak_homolog_but_keeps_equal_best_ties() {
+        // Independent random reference DNA avoids low-complexity mapper failure.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let reference: Vec<_> = (0..12_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[((state >> 17) & 3) as usize]
+            })
+            .collect();
+        let mut weaker = reference.clone();
+        for p in (50..weaker.len()).step_by(50) {
+            weaker[p] = if weaker[p] == b'A' { b'C' } else { b'A' };
+        }
+        let targets = vec![
+            ("exact_a".into(), reference.clone()),
+            ("exact_b".into(), reference.clone()),
+            ("weaker".into(), weaker),
+        ];
+        let broad = validation_mapper(targets.clone(), &config())
+            .unwrap()
+            .map_seq("admission_read", &reference);
+        assert!(
+            broad
+                .mappings
+                .iter()
+                .any(|m| m.target_id == 2 && !m.is_primary),
+            "broad admission did not retain the weaker homolog: {:?}",
+            broad
+                .mappings
+                .iter()
+                .map(|m| (m.target_id, m.is_primary, m.score))
+                .collect::<Vec<_>>()
+        );
+        let strict_config = ValidationConfig::paper_diagnostics(false, 8);
+        let strict = validation_mapper(targets, &strict_config)
+            .unwrap()
+            .map_seq("admission_read", &reference);
+        assert!(strict.mappings.iter().any(|m| m.target_id == 0));
+        assert!(strict.mappings.iter().any(|m| m.target_id == 1));
+        assert!(
+            strict.mappings.iter().any(|m| !m.is_primary),
+            "equally scoring secondary must remain available"
+        );
+        assert!(
+            !strict.mappings.iter().any(|m| m.target_id == 2),
+            "weak homolog survived score-ratio admission: {:?}",
+            strict
+                .mappings
+                .iter()
+                .map(|m| (m.target_id, m.is_primary, m.score))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn diagnostic_admission_preserves_independently_mapped_supplementary_segments() {
+        let mut state = 0xa076_1d64_78bd_642f_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[((state >> 17) & 3) as usize]
+        };
+        let left: Vec<_> = (0..6_000).map(|_| next()).collect();
+        let right: Vec<_> = (0..6_000).map(|_| next()).collect();
+        let mut query = left.clone();
+        query.extend_from_slice(&right);
+        let mapper = validation_mapper(
+            vec![("left".into(), left), ("right".into(), right)],
+            &ValidationConfig::paper_diagnostics(false, 8),
+        )
+        .unwrap();
+        let result = mapper.map_seq("split_read", &query);
+        assert!(
+            result
+                .mappings
+                .iter()
+                .any(|m| m.target_id == 0 && m.is_primary)
+        );
+        assert!(
+            result
+                .mappings
+                .iter()
+                .any(|m| m.target_id == 1 && m.is_primary)
+        );
+        assert!(
+            result.mappings.iter().any(|m| m.is_supplementary),
+            "split read lost supplementary placement"
+        );
+    }
+
+    #[test]
+    fn paper_mapping_uses_native_preset_geometry_and_flags() {
+        let mut state = 0x6a09_e667_f3bc_c909_u64;
+        let sequence: Vec<_> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[((state >> 17) & 3) as usize]
+            })
+            .collect();
+        let target = vec![("reference".into(), sequence)];
+        let hifi = validation_mapper(
+            target.clone(),
+            &ValidationConfig::paper_diagnostics(false, 8),
+        )
+        .unwrap();
+        let native_hifi = Aligner::builder(Preset::MapHifi)
+            .cigar(true)
+            .from_seqs(target.clone())
+            .unwrap();
+        assert_eq!((hifi.index().kmer_size, hifi.index().window_size), (19, 19));
+        assert_eq!(hifi.options().flags, native_hifi.options().flags);
+        assert!(!hifi.options().flags.contains(AlignFlags::NO_LJOIN));
+        assert_eq!(hifi.options().seeding.min_mid_occ, 50);
+        assert_eq!(hifi.options().seeding.max_mid_occ, 500);
+        assert_eq!(
+            hifi.options().seeding.mid_occ,
+            native_hifi.options().seeding.mid_occ
+        );
+        let ont = validation_mapper(
+            target.clone(),
+            &ValidationConfig::paper_diagnostics(true, 8),
+        )
+        .unwrap();
+        let native_ont = Aligner::builder(Preset::MapOnt)
+            .cigar(true)
+            .from_seqs(target.clone())
+            .unwrap();
+        assert_eq!((ont.index().kmer_size, ont.index().window_size), (15, 10));
+        assert_eq!(ont.options().flags, native_ont.options().flags);
+        let legacy_ont = validation_mapper(
+            target,
+            &ValidationConfig {
+                nanopore: true,
+                ..ValidationConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (legacy_ont.index().kmer_size, legacy_ont.index().window_size),
+            (15, 11)
+        );
+        assert!(legacy_ont.options().flags.contains(AlignFlags::NO_LJOIN));
+    }
+
+    #[test]
+    fn paper_mapping_keeps_repetitive_reference_seeds_for_native_query_time_filtering() {
+        use crate::mapper::align::sketch::sketch_sequence;
+        let mut state = 0xbb67_ae85_84ca_a73b_u64;
+        let motif: Vec<_> = (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[((state >> 17) & 3) as usize]
+            })
+            .collect();
+        let mut minis = Vec::new();
+        sketch_sequence(&motif, motif.len(), 19, 19, 0, false, &mut minis);
+        let hash = minis[minis.len() / 2].x >> 8;
+        let reference = vec![("repeat".into(), motif.repeat(600))];
+        let paper = validation_mapper(
+            reference.clone(),
+            &ValidationConfig::paper_diagnostics(false, 8),
+        )
+        .unwrap();
+        let legacy = validation_mapper(reference, &ValidationConfig::default()).unwrap();
+        assert!(paper.index().get(hash).unwrap().len() > 512);
+        assert!(legacy.index().get(hash).is_none());
+        assert!((50..=500).contains(&paper.options().seeding.mid_occ));
+    }
+
+    #[test]
+    fn paper_secondary_admission_caps_five_ties_without_requiring_unique_mapping() {
+        let mut state = 0xd1b5_4a32_d192_ed03_u64;
+        let sequence: Vec<_> = (0..12_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGT"[((state >> 17) & 3) as usize]
+            })
+            .collect();
+        let targets: Vec<_> = (0..8)
+            .map(|id| (format!("identical_{id}"), sequence.clone()))
+            .collect();
+        let paper = validation_mapper(
+            targets.clone(),
+            &ValidationConfig::paper_diagnostics(false, 8),
+        )
+        .unwrap()
+        .map_seq("repeat_read", &sequence);
+        let broad = validation_mapper(targets, &config())
+            .unwrap()
+            .map_seq("repeat_read", &sequence);
+        assert_eq!(paper.mappings.iter().filter(|m| !m.is_primary).count(), 5);
+        assert_eq!(paper.mappings.iter().filter(|m| m.is_primary).count(), 1);
+        assert_eq!(broad.mappings.iter().filter(|m| !m.is_primary).count(), 7);
+        assert!(
+            paper.mappings.iter().all(|m| m.mapq < 10),
+            "equal-best alternatives must remain labelled ambiguous"
+        );
+    }
+
+    #[test]
+    fn paper_score_ratio_preserves_native_near_score_exception() {
+        use crate::mapper::align::filter::{FilterParams, check_secondary_filter};
+        let mapper = validation_mapper(
+            vec![(
+                "reference".into(),
+                b"ACGTTGCAACGTAGCTCGATCGATCGTAGCTAGCATCGATCGATCGATCGTAGCATCGATCGATCGATC".to_vec(),
+            )],
+            &ValidationConfig::paper_diagnostics(false, 8),
+        )
+        .unwrap();
+        let params = FilterParams::new(mapper.options(), mapper.index());
+        let near =
+            check_secondary_filter(1_000 - params.min_diff, false, 1_000, false, &params, false);
+        assert!(!near.passes_ratio && near.passes_min_diff && near.passes);
+        let weak =
+            check_secondary_filter(999 - params.min_diff, false, 1_000, false, &params, false);
+        assert!(!weak.passes);
+        // The public structural-only default retains its original admission.
+        assert_eq!(ValidationConfig::default().secondary_score_ratio, 0.0);
+        assert_eq!(ValidationConfig::default().max_secondary_alignments, 64);
+    }
+
+    #[test]
+    fn optional_variant_hook_uses_only_accepted_alignments_without_changing_coverage() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = contig(100, false);
+        let references = [&target];
+        let mut spools = crate::diagnostics::variants::VariantSpools::new(
+            temporary.path(),
+            temporary.path(),
+            &references,
+            1,
+        )
+        .unwrap();
+        let mut sequence = vec![b'A'; 100];
+        sequence[50] = b'G';
+        for id in 0..10 {
+            let enabled = mapping_evidence_impl(
+                id,
+                &sequence,
+                &references,
+                0,
+                1,
+                &config(),
+                [
+                    mapping("100M", 0, 100, 0, 100, Strand::Forward),
+                    // Inconsistent consumed query length: the outer validator must
+                    // reject this placement before it reaches the variant engine.
+                    mapping("99M", 0, 100, 0, 100, Strand::Forward),
+                ],
+                true,
+            );
+            let disabled = mapping_evidence(
+                id,
+                &sequence,
+                &references,
+                0,
+                1,
+                &config(),
+                [mapping("100M", 0, 100, 0, 100, Strand::Forward)],
+            );
+            assert_eq!(enabled.alignments, 1);
+            assert_eq!(enabled.targets[0].intervals, disabled.targets[0].intervals);
+            assert!(disabled.targets[0].variants.is_none());
+            spools
+                .deposit(id, 0, enabled.targets[0].variants.as_ref().unwrap())
+                .unwrap();
+        }
+        let result = spools.finish(&references, &[]).unwrap();
+        assert_eq!(result[0].unsupported_snvs, 1);
+        assert_eq!(result[0].sites[0].position, 50);
+        assert_eq!(result[0].sites[0].alternate_reads, 10);
     }
 
     #[test]

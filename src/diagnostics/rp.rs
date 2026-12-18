@@ -49,6 +49,65 @@ pub struct RpAssessment {
     /// `assessed` or `outside_scope`; execution failures return an error.
     pub status: String,
 }
+/// Lightweight gene coordinates retained for variant-impact summaries. Protein
+/// bodies are released after their bounded prediction/search wave.
+#[derive(Debug, Clone, Serialize)]
+pub struct GeneAnnotation {
+    pub id: usize,
+    pub start: usize,
+    pub end: usize,
+    pub strand: String,
+    /// Prediction touches an artificial long-contig window boundary.
+    pub window_edge: bool,
+}
+
+pub(crate) struct AnnotationReport {
+    pub rp: Vec<RpAssessment>,
+    pub genes: Vec<Vec<GeneAnnotation>>,
+}
+
+#[derive(Clone, Copy)]
+struct GeneWindow {
+    contig: usize,
+    start: usize,
+    end: usize,
+    core_start: usize,
+    core_end: usize,
+}
+
+fn gene_windows(contigs: &[ContigRecord], all_genes: bool) -> Vec<GeneWindow> {
+    const HALO: usize = 16 * 1024;
+    const CORE: usize = BATCH_DNA_BASES - 2 * HALO;
+    let mut windows = Vec::new();
+    for (id, contig) in contigs.iter().enumerate() {
+        let length = contig.sequence.len();
+        if !all_genes && !eligible(contig) {
+            continue;
+        }
+        if length <= BATCH_DNA_BASES {
+            windows.push(GeneWindow {
+                contig: id,
+                start: 0,
+                end: length,
+                core_start: 0,
+                core_end: length,
+            });
+        } else {
+            for core_start in (0..length).step_by(CORE) {
+                let core_end = (core_start + CORE).min(length);
+                windows.push(GeneWindow {
+                    contig: id,
+                    start: core_start.saturating_sub(HALO),
+                    end: (core_end + HALO).min(length),
+                    core_start,
+                    core_end,
+                });
+            }
+        }
+    }
+    windows
+}
+
 #[derive(Debug)]
 struct Gene {
     contig: usize,
@@ -64,10 +123,31 @@ pub fn assess(
     config: &RpConfig,
     work: &Path,
 ) -> Result<Vec<RpAssessment>> {
+    Ok(annotate(contigs, config, work, false)?.rp)
+}
+
+/// Annotate all contigs for small-variant gene impact and screen RP circles in
+/// the same pass. Long contigs use <=1 MiB windows with 16 kb overlapping flanks;
+/// known RP-eligible circles stay intact, preserving their existing calls.
+pub(crate) fn assess_with_genes(
+    contigs: &[ContigRecord],
+    config: &RpConfig,
+    work: &Path,
+) -> Result<AnnotationReport> {
+    annotate(contigs, config, work, true)
+}
+
+fn annotate(
+    contigs: &[ContigRecord],
+    config: &RpConfig,
+    work: &Path,
+    all_genes: bool,
+) -> Result<AnnotationReport> {
     ensure!(
         config.threads > 0,
-        "RP annotation requires at least one thread"
+        "gene annotation requires at least one thread"
     );
+    let mut annotations = vec![Vec::new(); contigs.len()];
     let mut result: Vec<_> = contigs
         .iter()
         .map(|c| RpAssessment {
@@ -82,20 +162,23 @@ pub fn assess(
             .into(),
         })
         .collect();
-    let indices: Vec<_> = contigs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| eligible(c).then_some(i))
-        .collect();
-    if indices.is_empty() {
-        return Ok(result);
+    let windows = gene_windows(contigs, all_genes);
+    if windows.is_empty() {
+        return Ok(AnnotationReport {
+            rp: result,
+            genes: annotations,
+        });
     }
-    let models = load_models(config.models.as_deref())?;
-    // Bound model-specific domain/traceback scratch even on very large nodes.
+    let models = if contigs.iter().any(eligible) {
+        load_models(config.models.as_deref())?
+    } else {
+        Vec::new()
+    };
+    // Bound both predictor and profile-search scratch on large nodes.
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.threads.min(models.len()).min(8))
+        .num_threads(config.threads.min(8))
         .build()
-        .context("create RP profile-search workers")?;
+        .context("create gene/profile annotation workers")?;
     fs::create_dir_all(work).context("create RP annotation work directory")?;
     // This guaranteed-empty directory selects the dependency's embedded training
     // data instead of accidentally loading a caller's working-directory models.
@@ -108,47 +191,75 @@ pub fn assess(
         fgs_hmm::get_train_from_file(training_dir.path().to_path_buf(), PathBuf::from("complete"))
             .context("load embedded FragGeneScanRs complete-genome training data")?;
     let mut cursor = 0;
-    while cursor < indices.len() {
+    while cursor < windows.len() {
         let start = cursor;
         let mut bases = 0;
-        while cursor < indices.len() {
-            let next = contigs[indices[cursor]].sequence.len();
+        while cursor < windows.len() {
+            let next = windows[cursor].end - windows[cursor].start;
             if cursor > start && bases + next > BATCH_DNA_BASES {
                 break;
             }
             bases += next;
             cursor += 1;
         }
-        let batch = &indices[start..cursor];
+        let batch = &windows[start..cursor];
         let predictions: Vec<Result<Vec<Gene>>> = pool.install(|| {
             batch
                 .par_iter()
-                .map(|&id| predict_genes(&global, &locals, id, &contigs[id]))
+                .map(|window| {
+                    let contig = &contigs[window.contig];
+                    predict_gene_slice(
+                        &global,
+                        &locals,
+                        window.contig,
+                        &contig.id,
+                        &contig.sequence[window.start..window.end],
+                    )
+                })
                 .collect()
         });
         let mut genes = Vec::new();
-        for prediction in predictions {
+        for (window, prediction) in batch.iter().zip(predictions) {
             for mut gene in prediction? {
-                // HMM target IDs index this ordered in-memory batch, not a FASTA
-                // header containing original contig names or gene coordinates.
-                gene.sequence.name = genes.len().to_string();
-                genes.push(gene);
+                gene.start += window.start;
+                gene.end += window.start;
+                let midpoint = gene.start + (gene.end - gene.start) / 2;
+                if midpoint < window.core_start || midpoint >= window.core_end {
+                    continue;
+                }
+                if all_genes {
+                    let retained = &mut annotations[gene.contig];
+                    retained.push(GeneAnnotation {
+                        id: retained.len(),
+                        start: gene.start,
+                        end: gene.end,
+                        strand: gene.strand.clone(),
+                        window_edge: (window.start > 0 && gene.start <= window.start + 3)
+                            || (window.end < contigs[gene.contig].sequence.len()
+                                && gene.end + 3 >= window.end),
+                    });
+                }
+                if eligible(&contigs[gene.contig]) {
+                    // HMM IDs index this ordered in-memory batch.
+                    gene.sequence.name = genes.len().to_string();
+                    genes.push(gene);
+                }
             }
         }
-        if genes.is_empty() {
-            continue;
-        }
-        let hits: Vec<Result<Vec<(usize, RpHit)>>> = pool.install(|| {
-            models
-                .par_iter()
-                .map(|model| search_model(model, &genes))
-                .collect()
-        });
-        for model_hits in hits {
-            for (contig, hit) in model_hits? {
-                result[contig].hits.push(hit);
+        if !genes.is_empty() {
+            let hits: Vec<Result<Vec<(usize, RpHit)>>> = pool.install(|| {
+                models
+                    .par_iter()
+                    .map(|model| search_model(model, &genes))
+                    .collect()
+            });
+            for model_hits in hits {
+                for (contig, hit) in model_hits? {
+                    result[contig].hits.push(hit);
+                }
             }
         }
+        log::debug!("Annotated {} of {} gene windows", cursor, windows.len());
     }
     for assessment in &mut result {
         assessment.hits.sort_by(|a, b| {
@@ -166,7 +277,17 @@ pub fn assess(
         assessment.flag =
             assessment.status == "assessed" && assessment.family_count >= MIN_FAMILIES;
     }
-    Ok(result)
+    for genes in &mut annotations {
+        genes.sort_unstable_by_key(|g| (g.start, g.end, g.strand.clone()));
+        genes.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.strand == b.strand);
+        for (id, gene) in genes.iter_mut().enumerate() {
+            gene.id = id;
+        }
+    }
+    Ok(AnnotationReport {
+        rp: result,
+        genes: annotations,
+    })
 }
 
 fn eligible(contig: &ContigRecord) -> bool {
@@ -216,18 +337,29 @@ fn load_models(path: Option<&Path>) -> Result<Vec<Hmm>> {
 }
 
 /// Predict complete-genome ORFs directly through the linked Rust library.
+#[cfg(test)]
 fn predict_genes(
     global: &fgs_hmm::Global,
     locals: &[fgs_hmm::Local],
     id: usize,
     contig: &ContigRecord,
 ) -> Result<Vec<Gene>> {
+    predict_gene_slice(global, locals, id, &contig.id, &contig.sequence)
+}
+
+fn predict_gene_slice(
+    global: &fgs_hmm::Global,
+    locals: &[fgs_hmm::Local],
+    id: usize,
+    contig_name: &str,
+    dna: &[u8],
+) -> Result<Vec<Gene>> {
     // The dependency indexes the first three bases without checking length.
     // Complete-genome mode cannot emit a gene from <=120 input nucleotides.
-    if contig.sequence.len() <= 120 {
+    if dna.len() <= 120 {
         return Ok(Vec::new());
     }
-    let sequence: Vec<_> = contig.sequence.iter().copied().map(Nuc::from).collect();
+    let sequence: Vec<_> = dna.iter().copied().map(Nuc::from).collect();
     let local = locals
         .get(count_cg_content(&sequence))
         .context("FragGeneScanRs GC-specific model index is out of range")?;
@@ -238,7 +370,7 @@ fn predict_genes(
     .map_err(|_| {
         anyhow::anyhow!(
             "FragGeneScanRs library failed while predicting contig {}",
-            contig.id
+            contig_name
         )
     })?;
     let alphabet = Alphabet::amino();
@@ -246,14 +378,14 @@ fn predict_genes(
     let mut encoded_protein = Vec::new();
     for gene in prediction.genes {
         ensure!(
-            gene.start > 0 && gene.start <= gene.end && gene.end <= contig.sequence.len(),
+            gene.start > 0 && gene.start <= gene.end && gene.end <= dna.len(),
             "FragGeneScanRs returned invalid gene coordinates for {}",
-            contig.id
+            contig_name
         );
         ensure!(
             gene.dna.len() >= 3,
             "FragGeneScanRs returned an empty gene for {}",
-            contig.id
+            contig_name
         );
         // Use the library's translation, including strand, frame corrections,
         // terminal-stop removal and alternative start-codon methionine handling.
@@ -329,6 +461,41 @@ mod tests {
 
     fn embedded_training(dir: &Path) -> (Box<fgs_hmm::Global>, Vec<fgs_hmm::Local>) {
         fgs_hmm::get_train_from_file(dir.to_path_buf(), PathBuf::from("complete")).unwrap()
+    }
+
+    #[test]
+    fn long_contig_gene_windows_are_bounded_and_have_exactly_one_owner() {
+        let length = 3 * BATCH_DNA_BASES + 17;
+        let contigs = vec![ContigRecord {
+            id: "long".into(),
+            sequence: vec![b'A'; length],
+            coverage: 0.0,
+            circular: false,
+        }];
+        let windows = gene_windows(&contigs, true);
+        assert!(windows.len() > 1);
+        assert_eq!(windows[0].core_start, 0);
+        assert_eq!(windows.last().unwrap().core_end, length);
+        for (i, window) in windows.iter().enumerate() {
+            assert!(window.end - window.start <= BATCH_DNA_BASES);
+            assert!(window.start <= window.core_start && window.end >= window.core_end);
+            if i > 0 {
+                assert_eq!(windows[i - 1].core_end, window.core_start);
+            }
+        }
+        assert!(gene_windows(&contigs, false).is_empty());
+        let circles = vec![ContigRecord {
+            id: "circle".into(),
+            sequence: vec![b'A'; 499_999],
+            coverage: 0.0,
+            circular: true,
+        }];
+        let circle_windows = gene_windows(&circles, true);
+        assert_eq!(circle_windows.len(), 1);
+        assert_eq!(
+            (circle_windows[0].start, circle_windows[0].end),
+            (0, 499_999)
+        );
     }
 
     #[test]

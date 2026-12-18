@@ -307,8 +307,8 @@ fn assembly_command() -> Command {
 fn diagnostics_command() -> Command {
     Command::new("diag")
         .alias("diagnose")
-        .about("Inspect assembled contigs with read coverage, clipping, repeat and ribosomal-protein flags")
-        .long_about("Generate an offline interactive HTML report from reads and assembled contigs. Flags are screening evidence, not confirmed assembly errors. Automatic ribosomal-protein detection uses the linked frag_gene_scan_rs and hmmer-pure-rs libraries with embedded models; no external gene-caller or HMMER executable is required.")
+        .about("Inspect contigs with coverage, GC, small variants, chimera, repeat and RP signals")
+        .long_about("Generate an offline interactive HTML report from reads and assembled contigs. Tracks include aligned-base coverage, GC content, clipping, SNVs, small indels and possible chimeric junctions. Flags are screening evidence, not confirmed assembly errors. Automatic ribosomal-protein detection uses the linked frag_gene_scan_rs and hmmer-pure-rs libraries with embedded models; no external gene-caller or HMMER executable is required.")
         .arg(Arg::new("input").short('i').long("input").required(true).num_args(1..).action(ArgAction::Append).value_parser(value_parser!(PathBuf)).help("Original FASTA/FASTQ reads, plain or gzip"))
         .arg(Arg::new("contigs").long("contigs").required(true).value_parser(value_parser!(PathBuf)).help("Assembled contig FASTA"))
         .arg(Arg::new("out-dir").short('o').long("out-dir").required(true).value_parser(value_parser!(PathBuf)).help("Empty output directory for HTML, JSON and TSV"))

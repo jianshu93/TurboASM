@@ -174,9 +174,10 @@ classifications, graph paths and run statistics.
 
 `diag` examines existing contigs and original reads. It does not run or
 modify the assembly pipeline. Its offline HTML report shows one selected
-contig at a time, with coverage, clipping, unsupported intervals, repeat spans
-and ribosomal-protein annotations. Controls allow contig selection and zooming;
-the JSON and TSV outputs retain the underlying statistics.
+contig at a time, with aligned coverage and GC tracks, clipping, unsupported
+intervals, SNVs, small indels, possible chimeric junctions, repeat spans and
+ribosomal-protein annotations. Controls allow contig selection and zooming;
+JSON and TSV outputs retain the underlying statistics.
 
 ```sh
 turboasm diag --input reads.fastq.gz --contigs assembly/contigs.fasta \
@@ -197,7 +198,12 @@ Protein searches use
 Versioned bacterial/archaeal RP profiles and their gathering cutoffs are bundled
 for offline use; their sources, accessions and checksums are recorded under
 `resources/rp`. `--rp-models FILE` accepts an alternative HMM collection with
-gathering cutoffs. Gene calling runs only on eligible known circular contigs.
+gathering cutoffs. Gene calls on all contigs provide variant-overlap annotations;
+RP profile searches remain limited to eligible known circular contigs. Prediction
+waves hold at most 1 MiB of DNA. Longer contigs use overlapping windows with
+16 kb flanks; unusually long genes and window-edge predictions may be incomplete.
+`genes.tsv` records contig-local gene IDs, spans, strands and window-edge status.
+Protein bodies are released after each wave.
 
 Circular topology is read from an adjacent TurboASM
 `contig_classification.tsv` or `assembly_graph.gfa`, or from FASTA header fields
@@ -213,6 +219,35 @@ The report follows the screening ideas in
   1,000 bp**. Display binning does not determine these intervals.
 - Clipping evidence records read-end positions and distinguishes exact-site
   clipping from the conservative alarms requiring no spanning-read rescue.
+- GC tracks show **G+C / A+C+G+T**, excluding ambiguous bases, in windows
+  targeting 1 kb (at most 2,000 display bins per contig). Hover and zoom compare
+  GC with depth, clipping and zero-coverage intervals at the same coordinates.
+- SNVs and **1–50 bp indels** use every retained **primary, secondary and
+  supplementary alignment observation**, including MAPQ 0. Reference support
+  from a secondary placement is retained even if another placement of that read
+  disagrees. The default view uses these paper-style counts: **zero** reference
+  support is unsupported; **nonzero but <50%** is minority. Classification needs
+  **10 alignment observations**. No base-quality, MAPQ or primary-only gate applies.
+- The optional **mapping-confident subset** uses at least 10 unique unconflicted
+  source reads backed by nonsecondary MAPQ ≥10 placements corroborating the
+  paper-style category. It never replaces or removes secondary support from the
+  default statistics. With multiple reference panels this extra tier is explicitly
+  unassessed; panel-local counts remain inspectable. Neither tier proves an error.
+- `small_variants.tsv` contains every observed variant and gene overlap;
+  HTML/JSON retain bounded examples and display bins. Variant depth counts
+  alignment records; coverage counts distinct-source-read unions, so their depths
+  can differ. Only equivalent artificial circular-index copies are deduplicated
+  in variant counts. Circular deletion ends may exceed contig length and carry
+  an origin-wrap flag. Other indel alleles stay in the denominator; unanchored
+  and compound events are unassessed. Assembly-length and callable-base rates
+  use separate denominators. Non-triplet indels in genes indicate possible
+  effects, not proven gene loss. Legacy raw fields ending in `_reads` count
+  alignment observations; `support_unit` records this explicitly.
+- Possible chimeric junctions combine read-support breaks with flanking GC or
+  coverage changes. Candidates retain their supporting evidence and ambiguity.
+  The composite thresholds are a documented heuristic inspired by Figure 2;
+  taxonomy and single-copy-marker duplication are not assessed. GC changes alone
+  do not establish a chimera, and an unflagged contig is not certified correct.
 - Repeat-rich circles are **shorter than 50 kb**, with **more than 70%** repeat
   coverage from off-diagonal self-alignments of **more than 200 bp** and
   **at least 80%** identity.
@@ -221,9 +256,19 @@ The report follows the screening ideas in
 
 These are investigation flags, not confirmed errors. This implementation is
 paper-inspired, not a bit-identical reproduction of the published workflow:
-coverage unions each source read's CIGAR-aligned bases across retained mappings,
-reference panels bound mapping work, and circular references are doubled and
-projected modulo molecule length. Rust seeded self-alignment differs in repeat
+secondary admission uses score ratio **1.0** and the native **five-secondary**
+cap, matching `-p 1 -N 5`, including native near-score exceptions. Native preset
+index/chain defaults are used without the former occurrence cap or `NO_LJOIN`
+override. In-process DNA is available for secondary records, serving the role of
+`--secondary-seq`. HiFi uses `map-hifi`; ONT uses `map-ont` as an extension.
+
+Remaining adaptations are explicit: equivalent circular-index copies are removed,
+coverage unions each source read's aligned bases, and references are partitioned
+to bound memory. Secondary ranking is panel-local with multiple partitions,
+unlike the paper's single-index ranking. The Rust mapper does not guarantee
+bit-identical minimap2 v2.28 alignments or anvi'o statistics.
+
+Rust seeded self-alignment differs in repeat
 sensitivity from BLAST, and FragGeneScanRs can predict different genes from
 Prodigal. Exact direct/inverted repeats use a suffix array; a work cap bounds
 the imperfect self-alignment fallback, and incomplete searches are labelled
