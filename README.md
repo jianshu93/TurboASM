@@ -200,6 +200,20 @@ Stage timings separate mapping, evidence processing and report generation.
 The complete reference index, concurrent workers and retained report data can
 consume substantially more RAM than the former partitioned implementation.
 
+Hover over the coverage track to open a **read-position pileup** for a 1, 5, 10,
+25 or 50 kb window; click coverage to pin it, and use **Follow hover** to resume.
+Gray blocks show aligned read positions, red marks true clipped ends, blue marks
+indels and teal marks supplementary placements. Secondary and MAPQ 0 evidence
+remains available and is shown lighter. Hover a read for its source ID, query
+coordinates, strand, MAPQ and mapping role. Nonoverlapping placements share rows;
+placement and distinct-source-read counts are separate from coverage depth.
+
+The existing mapping pass captures CIGAR geometry without storing read DNA or
+qualities. Coordinate tiles in `pileup/` load only for the inspected region;
+**Load more alignments** extends a partial view. Display limits are labelled and
+do not change diagnostic counts. Keep `pileup/` with the HTML/assets when copying
+the report. Earlier reports need a new `diag` run to collect read positions.
+
 **Save current SVG** exports the selected contig region and enabled tracks with
 axis lines, ticks, numeric tick labels and axis titles. Coverage, GC and variant
 counts retain their separate scales. **Save repeat SVG** includes both axes and
@@ -209,7 +223,12 @@ repeat filters. Both exports are standalone vector images.
 Repeat measurements cover linear and circular contigs, without an external
 reference genome. For the selected contig, a self-alignment dotplot shows direct
 and inverted matches with coordinates, lengths and identities; controls filter
-the displayed alignments and export the plot as SVG. Summary statistics describe
+both the overview highlights and the dotplot, and export the plot as SVG. The
+initial display shows only alignments **at least 5 kb** long. Lower Minimum
+alignment length to recover shorter matches. This is a display preference,
+not a paper-defined alarm; ordinary self-alignment counts have neutral badges.
+The repeat-rich-circle flag still uses the complete measured repeat coverage.
+Summary statistics describe
 retained, deduplicated representative alignments. Repeat-family tables report
 distinct observed loci and their orientation. Their copy counts describe the
 assembled sequence; they do not establish biological copy number or an assembly
@@ -248,7 +267,9 @@ Protein bodies are released after each wave.
 
 Circular topology is read from an adjacent TurboASM
 `contig_classification.tsv` or `assembly_graph.gfa`, or from FASTA header fields
-`circular=true` / `circular=false`. For other assemblies, supply
+`circular=true` / `circular=false`, or metaMDBG's `circular=yes` /
+`circular=no`. Native metaMDBG `contigs.fasta.gz` can be used directly without
+decompression or a separate topology file. When headers lack topology, supply
 `--circular-metadata FILE`: a TSV with `contig` and `circular` columns, or a GFA
 with `TP:Z:circular` / `TP:Z:linear` tags. Missing topology is shown as unknown;
 it cannot establish a repeat-rich-circle or RP-circle flag.

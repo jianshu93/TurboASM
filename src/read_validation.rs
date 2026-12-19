@@ -455,6 +455,7 @@ struct Evidence {
 }
 struct QueryEvidence {
     targets: Vec<Evidence>,
+    pileup: Vec<(usize, crate::diagnostics::pileup::PileupAlignment)>,
     alignments: usize,
     secondary: usize,
     supplementary: usize,
@@ -471,6 +472,7 @@ fn query_evidence(
     end: usize,
     c: &ValidationConfig,
     collect_variants: bool,
+    collect_pileup: bool,
 ) -> QueryEvidence {
     let mapping_started = Instant::now();
     let result = mapper.map_seq(&format!("qc_read_{query_id:020}"), sequence);
@@ -485,6 +487,7 @@ fn query_evidence(
         c,
         result.mappings,
         collect_variants,
+        collect_pileup,
     );
     evidence.mapping_elapsed = mapping_elapsed;
     evidence.evidence_elapsed = evidence_started.elapsed();
@@ -501,7 +504,123 @@ fn mapping_evidence(
     c: &ValidationConfig,
     mappings: impl IntoIterator<Item = Mapping>,
 ) -> QueryEvidence {
-    mapping_evidence_impl(query_id, sequence, contigs, begin, end, c, mappings, false)
+    mapping_evidence_impl(
+        query_id, sequence, contigs, begin, end, c, mappings, false, false,
+    )
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct PileupPlacementKey {
+    target: usize,
+    query_start: usize,
+    query_end: usize,
+    start: usize,
+    span: usize,
+    reverse: bool,
+    cigar: String,
+}
+
+/// Preserve alignment geometry only. Read bases and qualities never enter the
+/// report, and this hook is disabled for assembly validation.
+fn capture_pileup(
+    output: &mut Vec<(usize, crate::diagnostics::pileup::PileupAlignment)>,
+    copies: &mut HashMap<PileupPlacementKey, (usize, usize)>,
+    query_id: usize,
+    alignment: usize,
+    query_length: usize,
+    target: usize,
+    contig: &ContigRecord,
+    c: &ValidationConfig,
+    m: &Mapping,
+    cigar: &[(usize, u8)],
+) {
+    use std::fmt::Write as _;
+    if m.target_start == m.target_end || (!contig.circular && m.target_end > contig.sequence.len())
+    {
+        return;
+    }
+    let mut normalized = String::new();
+    let mut previous: Option<(usize, u8)> = None;
+    for &(n, op) in cigar {
+        if let Some((count, last)) = &mut previous {
+            if *last == op {
+                *count += n;
+                continue;
+            }
+            let _ = write!(normalized, "{count}{}", char::from(*last));
+        }
+        previous = Some((n, op));
+    }
+    if let Some((count, op)) = previous {
+        let _ = write!(normalized, "{count}{}", char::from(op));
+    }
+    let length = contig.sequence.len();
+    let start = if contig.circular {
+        m.target_start % length
+    } else {
+        m.target_start
+    };
+    let (mut left, mut right) = (m.query_start, query_length - m.query_end);
+    if m.strand == Strand::Reverse {
+        std::mem::swap(&mut left, &mut right);
+    }
+    let clip = |position: usize, overhang: usize| {
+        if overhang < c.clip_overhang
+            || position < c.clip_overhang
+            || m.target_len.saturating_sub(position) < c.clip_overhang
+            || (!contig.circular && length.saturating_sub(position) < c.clip_overhang)
+        {
+            0
+        } else {
+            overhang
+        }
+    };
+    let record = crate::diagnostics::pileup::PileupAlignment {
+        read: query_id as u64,
+        alignment: u32::try_from(alignment).expect("per-read alignment count exceeds u32"),
+        start,
+        end: start + (m.target_end - m.target_start),
+        query_start: m.query_start,
+        query_end: m.query_end,
+        query_length,
+        reverse: m.strand == Strand::Reverse,
+        mapq: m.mapq,
+        secondary: !m.is_primary,
+        supplementary: m.is_supplementary,
+        left_clip: clip(m.target_start, left),
+        right_clip: clip(m.target_end, right),
+        cigar: normalized,
+    };
+    let key = contig.circular.then(|| PileupPlacementKey {
+        target,
+        query_start: m.query_start,
+        query_end: m.query_end,
+        start,
+        span: m.target_end - m.target_start,
+        reverse: record.reverse,
+        cigar: record.cigar.clone(),
+    });
+    if let Some(&(raw_start, index)) = key.as_ref().and_then(|key| copies.get(key)) {
+        // Same-position mapping records remain separate. Only a reference-copy
+        // shift is removed, following the variant evidence's equivalence rule.
+        if raw_start != m.target_start {
+            let existing = &mut output[index].1;
+            existing.left_clip = existing.left_clip.max(record.left_clip);
+            existing.right_clip = existing.right_clip.max(record.right_clip);
+            existing.mapq = existing.mapq.max(record.mapq);
+            if (record.secondary, record.supplementary)
+                < (existing.secondary, existing.supplementary)
+            {
+                existing.secondary = record.secondary;
+                existing.supplementary = record.supplementary;
+            }
+            return;
+        }
+    }
+    if let Some(key) = key {
+        copies.insert(key, (m.target_start, output.len()));
+    }
+    output.push((target, record));
 }
 
 fn mapping_evidence_impl(
@@ -513,8 +632,11 @@ fn mapping_evidence_impl(
     c: &ValidationConfig,
     mappings: impl IntoIterator<Item = Mapping>,
     collect_variants: bool,
+    collect_pileup: bool,
 ) -> QueryEvidence {
     let mut targets: HashMap<usize, Evidence> = HashMap::new();
+    let mut pileup = Vec::new();
+    let mut pileup_copies = HashMap::new();
     let (mut alignments, mut secondary, mut supplementary, mut ambiguous_count) = (0, 0, 0, 0);
     for m in mappings {
         let target = begin + m.target_id;
@@ -546,7 +668,7 @@ fn mapping_evidence_impl(
         let mut indels = Vec::new();
         let (mut q, mut t) = (0usize, m.target_start);
         let mut valid = true;
-        for (n, op) in cigar {
+        for &(n, op) in &cigar {
             match op {
                 b'M' | b'=' | b'X' => {
                     let Some(te) = t.checked_add(n) else {
@@ -611,6 +733,20 @@ fn mapping_evidence_impl(
         secondary += usize::from(!m.is_primary);
         supplementary += usize::from(m.is_supplementary);
         ambiguous_count += usize::from(ambiguous);
+        if collect_pileup {
+            capture_pileup(
+                &mut pileup,
+                &mut pileup_copies,
+                query_id,
+                alignments - 1,
+                sequence.len(),
+                target,
+                contig,
+                c,
+                &m,
+                &cigar,
+            );
+        }
         let evidence = targets.entry(target).or_insert_with(|| Evidence {
             target,
             intervals: Vec::new(),
@@ -667,6 +803,7 @@ fn mapping_evidence_impl(
     targets.sort_unstable_by_key(|e| e.target);
     QueryEvidence {
         targets,
+        pileup,
         alignments,
         secondary,
         supplementary,
@@ -1276,7 +1413,14 @@ pub fn validate_fastx(
         "validation requires at least one reads file"
     );
     let references: Vec<_> = contigs.iter().collect();
-    validate_source(&references, ReadSource::Fastx(inputs), c, scratch, None)
+    validate_source(
+        &references,
+        ReadSource::Fastx(inputs),
+        c,
+        scratch,
+        None,
+        None,
+    )
 }
 
 /// Collect small-variant evidence from the same retained alignments as coverage.
@@ -1304,13 +1448,17 @@ pub(crate) fn validate_fastx_with_variants(
         &references,
         c.memory_gb,
     )?;
+    let mut pileup = crate::diagnostics::pileup::PileupSpools::new(scratch, out_dir, &references)?;
     let report = validate_source(
         &references,
         ReadSource::Fastx(inputs),
         c,
         scratch,
         Some(&mut variants),
+        Some(&mut pileup),
     )?;
+    log::info!("Writing position-based read pileup tiles");
+    pileup.finish()?;
     // Panel-local primary/MAPQ labels cannot establish global mapping confidence.
     // Preserve the raw evidence, but do not promote it across multiple panels.
     variants.set_mapping_confidence_eligible(report.reference_partitions <= 1);
@@ -1337,7 +1485,7 @@ pub fn validate_assembly_refs(
     c: &ValidationConfig,
     scratch: &Path,
 ) -> Result<ValidationReport> {
-    validate_source(contigs, ReadSource::Store(store), c, scratch, None)
+    validate_source(contigs, ReadSource::Store(store), c, scratch, None, None)
 }
 
 /// Share the mapper configuration with admission regressions so they exercise
@@ -1372,6 +1520,7 @@ fn validate_source(
     c: &ValidationConfig,
     scratch: &Path,
     mut variants: Option<&mut crate::diagnostics::variants::VariantSpools>,
+    mut pileup: Option<&mut crate::diagnostics::pileup::PileupSpools>,
 ) -> Result<ValidationReport> {
     ensure!(
         c.memory_gb > 0 && c.memory_gb <= 1024 && c.batch_bases > 0,
@@ -1559,6 +1708,7 @@ fn validate_source(
                 index_elapsed.as_secs_f64()
             );
             let collect_variants = variants.is_some();
+            let collect_pileup = pileup.is_some();
             let input_loop_started = Instant::now();
             let mut last_progress = Instant::now();
             let stats = source.for_each_batch(c, |first, batch| {
@@ -1576,6 +1726,7 @@ fn validate_source(
                             end,
                             c,
                             collect_variants,
+                            collect_pileup,
                         )
                     })
                     .collect();
@@ -1589,6 +1740,11 @@ fn validate_source(
                     report.supplementary_alignments += result.supplementary as u64;
                     report.ambiguous_alignments += result.ambiguous as u64;
                     report.aligned_read_target_pairs += result.targets.len() as u64;
+                    if let Some(spools) = pileup.as_deref_mut() {
+                        for (target, record) in &result.pileup {
+                            spools.deposit(*target, record)?;
+                        }
+                    }
                     for target in result.targets {
                         if let (Some(spools), Some(evidence)) =
                             (variants.as_deref_mut(), target.variants.as_ref())
@@ -2172,6 +2328,148 @@ mod tests {
     }
 
     #[test]
+    fn pileup_capture_preserves_scientific_evidence_and_mapping_roles() {
+        let target = contig(2000, false);
+        let sequence = vec![b'A'; 1000];
+        let mut supplementary = mapping("700M", 200, 2000, 100, 800, Strand::Reverse);
+        supplementary.is_supplementary = true;
+        let mut secondary = mapping("700M", 300, 2000, 100, 800, Strand::Forward);
+        secondary.is_primary = false;
+        secondary.mapq = 0;
+        let mappings = vec![
+            supplementary,
+            secondary,
+            mapping("699M", 200, 2000, 100, 800, Strand::Forward),
+        ];
+        let run = |capture| {
+            mapping_evidence_impl(
+                7,
+                &sequence,
+                &[&target],
+                0,
+                1,
+                &config(),
+                mappings.clone(),
+                false,
+                capture,
+            )
+        };
+        let enabled = run(true);
+        let disabled = run(false);
+        assert!(disabled.pileup.is_empty());
+        assert_eq!(enabled.alignments, 2);
+        assert_eq!(
+            (
+                enabled.alignments,
+                enabled.secondary,
+                enabled.supplementary,
+                enabled.ambiguous
+            ),
+            (
+                disabled.alignments,
+                disabled.secondary,
+                disabled.supplementary,
+                disabled.ambiguous
+            )
+        );
+        assert_eq!(enabled.targets[0].intervals, disabled.targets[0].intervals);
+        assert_eq!(enabled.targets[0].bridges, disabled.targets[0].bridges);
+        assert_eq!(
+            enabled.targets[0]
+                .events
+                .iter()
+                .map(|e| e.bytes())
+                .collect::<Vec<_>>(),
+            disabled.targets[0]
+                .events
+                .iter()
+                .map(|e| e.bytes())
+                .collect::<Vec<_>>()
+        );
+        let reverse = &enabled.pileup[0].1;
+        assert_eq!((reverse.read, reverse.start, reverse.end), (7, 200, 900));
+        assert_eq!((reverse.left_clip, reverse.right_clip), (200, 100));
+        assert!(reverse.reverse && reverse.supplementary && !reverse.secondary);
+        let forward = &enabled.pileup[1].1;
+        assert_eq!((forward.left_clip, forward.right_clip), (100, 200));
+        assert!(forward.secondary && forward.mapq == 0);
+    }
+
+    #[test]
+    fn pileup_circle_copies_merge_valid_clips_but_keep_distinct_placements() {
+        let target = contig(1000, true);
+        let sequence = vec![b'A'; 1000];
+        let mut artificial = mapping("500M", 0, 2000, 100, 600, Strand::Forward);
+        artificial.is_primary = false;
+        artificial.mapq = 0;
+        let interior = mapping("500M", 1000, 2000, 100, 600, Strand::Forward);
+        let run = |mappings| {
+            mapping_evidence_impl(
+                9,
+                &sequence,
+                &[&target],
+                0,
+                1,
+                &config(),
+                mappings,
+                false,
+                true,
+            )
+        };
+        for mappings in [
+            vec![artificial.clone(), interior.clone()],
+            vec![interior.clone(), artificial.clone()],
+        ] {
+            let result = run(mappings);
+            assert_eq!(result.alignments, 2);
+            assert_eq!(result.pileup.len(), 1);
+            let stored = &result.pileup[0].1;
+            assert_eq!(
+                (
+                    stored.start,
+                    stored.end,
+                    stored.left_clip,
+                    stored.right_clip
+                ),
+                (0, 500, 100, 400)
+            );
+            assert!(!stored.secondary && stored.mapq == 60);
+        }
+        assert_eq!(
+            run(vec![artificial.clone(), artificial.clone()])
+                .pileup
+                .len(),
+            2
+        );
+        let different_path = mapping("250M1I1D249M", 1000, 2000, 100, 600, Strand::Forward);
+        assert_eq!(run(vec![artificial, different_path]).pileup.len(), 2);
+        let crossing = run(vec![mapping("200M", 900, 2000, 100, 300, Strand::Forward)]);
+        let stored = &crossing.pileup[0].1;
+        assert_eq!((stored.start, stored.end), (900, 1100));
+        assert_eq!((stored.left_clip, stored.right_clip), (100, 700));
+        let index_end = run(vec![mapping("500M", 1500, 2000, 100, 600, Strand::Forward)]);
+        assert_eq!(index_end.pileup[0].1.right_clip, 0);
+    }
+
+    #[test]
+    fn pileup_does_not_turn_a_zero_reference_span_into_an_export_error() {
+        let target = contig(1000, false);
+        let result = mapping_evidence_impl(
+            0,
+            &[b'A'; 100],
+            &[&target],
+            0,
+            1,
+            &config(),
+            [mapping("100I", 500, 1000, 0, 100, Strand::Forward)],
+            false,
+            true,
+        );
+        assert_eq!(result.alignments, 1);
+        assert!(result.pileup.is_empty());
+    }
+
+    #[test]
     fn optional_variant_hook_uses_only_accepted_alignments_without_changing_coverage() {
         let temporary = tempfile::tempdir().unwrap();
         let target = contig(100, false);
@@ -2200,6 +2498,7 @@ mod tests {
                     mapping("99M", 0, 100, 0, 100, Strand::Forward),
                 ],
                 true,
+                false,
             );
             let disabled = mapping_evidence(
                 id,

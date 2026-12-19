@@ -1,5 +1,6 @@
 //! Optional, read-only assembly diagnostics. This module never edits an assembly.
 mod html;
+pub(crate) mod pileup;
 mod repeats;
 pub mod rp;
 mod structure;
@@ -52,10 +53,10 @@ pub struct DiagnosticsReport {
 
 fn topology(value: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
-        "true" | "1" | "circular" => Ok(true),
-        "false" | "0" | "linear" => Ok(false),
+        "true" | "1" | "circular" | "yes" => Ok(true),
+        "false" | "0" | "linear" | "no" => Ok(false),
         _ => {
-            bail!("unrecognized circular status {value:?}; expected true/false or circular/linear")
+            bail!("unrecognized circular status {value:?}; expected true/false, yes/no or circular/linear")
         }
     }
 }
@@ -426,7 +427,7 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
         let structure = structure::assess(&contigs, &validation);
         log::info!("Diagnostic phase timing: gene/RP annotation+gene TSV {:.3}s; repeats {:.3}s; read validation+variants {:.3}s; GC/chimera {:.3}s", annotation_elapsed.as_secs_f64(), repeat_elapsed.as_secs_f64(), validation_elapsed.as_secs_f64(), structure_started.elapsed().as_secs_f64());
         Ok(DiagnosticsReport {
-            schema_version: 5,
+            schema_version: 6,
             software: serde_json::json!({
                 "turboasm": env!("CARGO_PKG_VERSION"),
                 "hmmer_pure_rs": "0.10.0",
@@ -438,6 +439,7 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "rp_models": config.rp_models.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "bundled resources/rp/ribosomal.hmm.gz; see resources/rp/provenance.json".into()),
                 "diagnostic_alignment_profile": if config.nanopore { "map-ont -p 1 -N 5; ONT extension" } else { "map-hifi -p 1 -N 5 --secondary-seq equivalent" },
                 "reference_index_policy": "all contigs in one global index; source reads streamed once",
+                "pileup_policy": "position-only CIGAR alignments in offline coordinate tiles; captured during the existing mapping pass, no read DNA or qualities retained",
                 "repeat_details_policy": "contig self-alignments and observed repeat loci; incomplete searches and unresolved copy counts are labelled",
                 "variant_support_policy": "all retained primary, secondary and supplementary alignment observations; no MAPQ/primary-only gate in paper-style counts",
                 "default_variant_view": "all-retained-alignments; mapping-confident subset is optional",
@@ -455,6 +457,7 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "Repeat-rich circles: length <50000 bp, repeat union >70%, off-diagonal alignments >200 bp and >=80% identity. Rust seeded self-alignment differs in sensitivity from the paper's BLAST search.".into(),
                 "Repeat statistics and self-alignment dotplots cover linear and circular contigs. Exact direct/inverted matches plus bounded seeded self-alignment establish a repeat-coverage lower bound. Statistics summarize retained, deduplicated representative alignments rather than every possible pair; incomplete searches and truncated details are explicitly labelled.".into(),
                 "Repeat-family copy counts describe distinct homologous loci observed in the assembled sequence, not biological copy number. Overlapping/tandem or inconsistent orientation groups can remain unresolved. repeat_summary.tsv, repeat_alignments.tsv and repeat_families.tsv retain the measurements, coordinates and completeness status used by the selected-contig dotplot.".into(),
+                "Repeat highlights and dotplots initially show retained alignments at least 5000 bp long. This is an adjustable display preference, not a paper-defined alarm. Length filtering precedes interval unioning. Shorter alignments remain available; all repeat measurements and repeat-rich-circle flags use the complete admitted evidence, independent of the display filter.".into(),
                 "RP circles: length <500000 bp and >=3 distinct ribosomal-protein families, predicted with FragGeneScanRs and searched with hmmer-pure-rs. Gene-caller differences from the paper's Prodigal can change calls.".into(),
                 "GC fractions count G+C over canonical A/C/G/T only; ambiguous bases are excluded. Display windows target 1 kb and are capped at 2000 bins per contig.".into(),
                 "Paper-style variants count every retained primary, secondary and supplementary alignment observation, including MAPQ 0. Secondary reference support is preserved even if another placement of the same source read disagrees. Only artificial circular-index copies of an equivalent placement are deduplicated. At least 10 alignment observations are required; zero reference support is unsupported, nonzero but <50% is minority. No base-quality, MAPQ or primary-only gate applies to these counts.".into(),
@@ -464,6 +467,7 @@ pub fn run(config: &DiagnosticsConfig) -> Result<()> {
                 "All observed small variants are streamed to small_variants.tsv; JSON/HTML retain bounded examples (prioritizing paper-style minority/unsupported sites with mapping-confidence annotations) and per-contig bins, including separate low-depth/conflict status. A circular deletion's exclusive end is unwrapped and can exceed contig length when wraps_origin is true. Gene IDs are local to a contig and resolve through genes.tsv. Gene overlap and non-triplet indel length indicate potential impact, not verified loss of function.".into(),
                 "FragGeneScanRs gene-impact annotation covers all contigs. Contigs over 1 MiB use <=1 MiB windows with 16 kb overlap on each side and midpoint ownership; unusually long genes and boundary predictions may be incomplete. RP-eligible circles remain whole, preserving their original annotation policy.".into(),
                 "Structural indel markers require >150 bp, following Figure 2; they are read evidence, not standalone confirmed errors.".into(),
+                "Read-position pileups retain primary, secondary and supplementary placement geometry, strand, MAPQ and true clipped-end lengths. Equivalent artificial circular-index copies are collapsed; real circular-origin crossings do not create clipping. Hover previews and pinned windows load offline coordinate tiles with bounded caches. Displayed placement counts and unique source-read counts are distinct from coverage depth; partial tile loads are labelled. Base letters, qualities and destination-contig continuation colors are not assessed in this position-only viewer.".into(),
                 "Chimeric-contig screening combines read-support breakpoints with flanking GC/coverage discontinuities. Its thresholds are an explicit heuristic inspired by Figure 2, not the paper's taxonomic classification. Taxonomy and single-copy-marker duplication are not assessed; no flag does not establish absence of a chimera.".into(),
             ], validation, circular_status, repeats, rp, gene_counts, variants, structure,
         })
@@ -602,6 +606,27 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn gzipped_metamdbg_headers_supply_topology_without_sidecar() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        let dir = tempfile::tempdir()?;
+        let fasta = dir.path().join("contigs.fasta.gz");
+        let mut writer = GzEncoder::new(File::create(&fasta)?, Compression::default());
+        writer.write_all(b">ctg0 length=8 coverage=23.50 circular=yes\nACGTACGT\n>ctg1 length=4 coverage=11.00 circular=no\nACGT\n>renamed_circular_contig\nACGT\n")?;
+        writer.finish()?;
+        let (records, status) = load_contigs(&fasta, None)?;
+        assert_eq!(status, vec![Some(true), Some(false), None]);
+        assert_eq!(records[0].sequence, b"ACGTACGT");
+        assert!(records[0].circular && !records[1].circular);
+        // Explicit topology is still required for an arbitrary renamed ID;
+        // merely containing the word "circular" is not a topology declaration.
+        assert!(!records[2].circular);
+        let metadata = dir.path().join("metadata.tsv");
+        fs::write(&metadata, "contig\tcircular\nctg0\tfalse\n")?;
+        assert!(load_contigs(&fasta, Some(&metadata)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn topology_is_explicit_and_metadata_never_invents_linear_labels() -> Result<()> {
         let dir = tempfile::tempdir()?;

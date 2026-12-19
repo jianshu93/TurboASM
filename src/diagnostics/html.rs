@@ -10,6 +10,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fmt::Write as _, fs, path::Path};
 
+const DEFAULT_REPEAT_DISPLAY_BP: usize = 5_000;
+
 #[derive(Serialize)]
 struct Summary {
     index: usize,
@@ -44,6 +46,11 @@ pub fn write_report(out: &Path, report: &super::DiagnosticsReport) -> Result<()>
     fs::write(out.join("assets/report.css"), STYLE)?;
     fs::write(out.join("assets/index.js"), INDEX_SCRIPT)?;
     fs::write(out.join("assets/viewer.js"), VIEWER_SCRIPT)?;
+    fs::write(
+        out.join("assets/pileup.js"),
+        include_str!("pileup_viewer.js"),
+    )?;
+    fs::write(out.join("assets/pileup.css"), include_str!("pileup.css"))?;
     // Each page owns its temporary JSON/SVG and a distinct numeric path. Keep
     // indexed collection order so the summary and default selection are stable
     // across worker counts, then publish the index after every page is written.
@@ -86,6 +93,11 @@ pub fn write_report(out: &Path, report: &super::DiagnosticsReport) -> Result<()>
                 "structure": structure,
                 "variants": variants,
                 "gene_count": report.gene_counts.get(i).copied().unwrap_or(0),
+                "pileup": {
+                    "available": out.join(format!("pileup/{i:08}/manifest.js")).is_file(),
+                    "contig": i,
+                    "tile_bases": super::pileup::TILE_BASES,
+                },
             });
             let summary = Summary {
                 index: i,
@@ -206,7 +218,7 @@ fn contig_page(data: &Value) -> Result<String> {
     let repeat_panel = repeat_panel(data);
     Ok(format!(
         r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{} — assembly diagnostics</title><link rel="stylesheet" href="../assets/report.css"></head>
+<title>{} — assembly diagnostics</title><link rel="stylesheet" href="../assets/report.css"><link rel="stylesheet" href="../assets/pileup.css"></head>
 <body class="contig-page"><header><h1>{}</h1><p id="contig-metrics"></p><div id="flag-badges" class="badges"></div></header>
 <div class="viewer-layout"><aside class="inspection-controls"><h2>Inspect a region</h2>
 <label for="from">First base</label><input id="from" type="number" min="1" step="1">
@@ -231,6 +243,7 @@ fn contig_page(data: &Value) -> Result<String> {
 <label for="variant-filter">Variant table</label><select id="variant-filter"><option value="flagged" selected>All retained mappings: minority / unsupported</option><option value="all">All retained mapping examples</option><option value="confident">Optional mapping-confident disagreements</option><option value="ambiguous">Ambiguous mapping annotation</option><option value="unsupported">All mappings: reference unsupported</option><option value="minority">All mappings: reference minority</option><option value="low_depth">All mappings: below callable depth</option><option value="unassessed">Unassessed / conflicting evidence</option></select>
 <p class="small"><a href="../small_variants.tsv">Complete variant evidence (TSV)</a> · <a href="../genes.tsv">Predicted genes (TSV)</a></p>
 <label><input type="checkbox" data-track="repeats" checked><span class="swatch repeats"></span>Self-alignment repeats</label>
+<p class="small muted">Only alignments at least 5 kb are highlighted initially. Change Minimum alignment length below to inspect shorter matches. This display filter does not change repeat-rich-circle flags or measurements.</p>
 <label><input type="checkbox" data-track="rp" checked><span class="swatch rp"></span>Ribosomal-protein genes</label>
 <p class="small muted">Click an evidence interval below to center it. Scroll over the plot to zoom; drag to move.</p>
 <button id="save-svg">Save current SVG</button><p class="small caution">Screening flags are candidates for investigation, not proof of an assembly error.</p></aside>
@@ -238,11 +251,17 @@ fn contig_page(data: &Value) -> Result<String> {
 <div class="plot-row"><div class="track-labels"><span class="depth-max"></span><span class="depth-half"></span><span class="depth-zero">0×</span><span class="gc-max">100% GC</span><span class="gc-half">50%</span><span class="gc-zero">0%</span><span class="gap-label">Zero depth</span><span class="clip-label">Clipping</span><span class="chimera-label">Breakpoints</span><span class="snv-label">SNV sites</span><span class="indel-label">Indel alleles</span><span class="repeat-label">Repeats</span><span class="rp-label">RP genes</span></div>
 <div id="plot-shell" class="plot-shell">{svg}<div id="tooltip" class="plot-tooltip" hidden></div></div></div>
 <div id="x-axis" class="x-axis"></div><p id="hover-status" class="small hover-status" aria-live="off">Move over the plot to inspect a coordinate.</p>
+<section id="pileup-panel" class="pileup-panel" hidden aria-labelledby="pileup-heading"><h2 id="pileup-heading">Read-position pileup</h2>
+<p class="small muted">Pause over coverage to preview nearby reads; click coverage to pin the window. Gray: aligned blocks; red: clipped ends; blue: indels; teal: supplementary placements. Dashed/light: secondary or MAPQ 0 evidence. Nonoverlapping reads share rows. Positions and CIGAR geometry only; no base letters or quality shading.</p>
+<div class="pileup-controls"><label for="pileup-window">Window</label><select id="pileup-window"><option value="1000">1 kb</option><option value="5000" selected>5 kb</option><option value="10000">10 kb</option><option value="25000">25 kb</option><option value="50000">50 kb</option></select><button id="pileup-unpin">Follow hover</button><button id="pileup-load-more" hidden>Load more alignments</button></div>
+<p id="pileup-status" class="small pileup-status" aria-live="polite">Hover over the coverage plot to inspect a local pileup.</p>
+<div id="pileup-scroll" class="pileup-scroll"><svg id="pileup-plot" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Local read alignment positions"></svg></div>
+<p id="pileup-read-details" class="small muted pileup-read-details" aria-live="polite">Move over a read to inspect its coordinates, strand, mapping role and clipping.</p></section>
 <p id="variant-confidence-status" class="small evidence-note"></p>
 {repeat_panel}
 <details open><summary>Evidence intervals and gene hits</summary><div id="evidence"></div></details>
 <details><summary>Assessment details</summary><div id="assessment-details"></div></details>
-</section></div><script id="contig-data" type="application/json">{}</script><script src="../assets/viewer.js"></script></body></html>"##,
+</section></div><script id="contig-data" type="application/json">{}</script><script src="../assets/viewer.js"></script><script src="../assets/pileup.js"></script></body></html>"##,
         escape_html(name),
         escape_html(name),
         script_json(data)?
@@ -293,12 +312,13 @@ fn repeat_panel(data: &Value) -> String {
     let mut html = format!(
         r##"<section class="repeat-inspection" aria-labelledby="repeat-heading"><h2 id="repeat-heading">Within-contig self-alignment</h2>
 <div class="repeat-layout"><aside class="repeat-controls"><h3>Repeat plot controls</h3>
-<label for="repeat-min-length">Minimum alignment length (bp)</label><input id="repeat-min-length" type="number" min="0" step="1" value="0">
+<label for="repeat-min-length">Minimum alignment length (bp)</label><input id="repeat-min-length" type="number" min="0" step="1" value="{DEFAULT_REPEAT_DISPLAY_BP}">
 <label for="repeat-min-identity">Minimum identity (%)</label><input id="repeat-min-identity" type="number" min="0" max="100" step="0.1" value="0">
 <label for="repeat-orientation">Orientation</label><select id="repeat-orientation"><option value="all">Direct and inverted</option><option value="direct">Direct only</option><option value="inverted">Inverted only</option></select>
 <h3>Legend</h3><p class="small"><span class="swatch repeat-direct"></span>Direct repeat (+)<br><span class="swatch repeat-inverted"></span>Inverted repeat (−)</p>
 <p class="small muted">Opacity ranges from 0.2 at 80% identity to 1 at 100%, clamped outside that range. Hover over a line for coordinates, length, identity and evidence source. Each retained pair is shown once; reciprocal hits are not mirrored.</p>
 <p class="small muted">Dashed gray diagonal: identity guide only, excluded from alignment counts. Both axes use 0-based contig boundaries, with units shown in the axis titles; intervals are half-open.</p>
+<p class="small muted">The initial 5 kb cutoff emphasizes long matches in both plots; it is a display preference, not a paper-defined alarm. Shorter matches remain in the data. The paper's repeat-rich-circle screen uses short circles and the fraction covered by repeats, independently of this filter.</p>
 <button id="save-repeat-svg">Save repeat SVG</button><p id="repeat-visible-count" class="small" aria-live="polite"></p>
 <h3>Retained-hit statistics</h3><dl class="repeat-stats"><dt>Candidate observations before deduplication</dt><dd>{}</dd><dt>Representative alignments</dt><dd>{}</dd><dt>Direct / inverted</dt><dd>{} / {}</dd><dt>Alignment length, min–max</dt><dd>{}</dd><dt>Mean alignment length</dt><dd>{}</dd><dt>Identity, min–max</dt><dd>{}</dd><dt>Mean identity</dt><dd>{}</dd><dt>Repeat families</dt><dd>{}</dd><dt>Resolved / unresolved families</dt><dd>{} / {}</dd><dt>Maximum observed distinct loci</dt><dd>{}</dd></dl>
 <p class="small repeat-detail-status">{}</p>"##,
@@ -440,6 +460,7 @@ fn repeat_dotplot_svg(data: &Value) -> String {
         r##"<text class="repeat-axis-title" data-axis="query" x="320" y="632" text-anchor="middle" font-size="12">Query contig position ({unit})</text><text class="repeat-axis-title" data-axis="target" transform="translate(-36 320) rotate(-90)" text-anchor="middle" font-size="12">Target contig position ({unit})</text><text class="repeat-axis-origin" x="320" y="48" text-anchor="middle" font-size="10">0-based boundary coordinates; tick labels in {unit}</text></g><g id="repeat-hit-lines" stroke-width="2" stroke-linecap="round">"##,
     );
     let mut retained = 0;
+    let mut displayed = 0;
     for hit in array(&data["repeats"], "alignments") {
         let (qs, qe, ts, te) = (
             number(hit, "query_start"),
@@ -479,9 +500,15 @@ fn repeat_dotplot_svg(data: &Value) -> String {
                 .as_u64()
                 .map_or_else(|| "unresolved".into(), |v| v.to_string()),
         );
+        let hidden = if number(hit, "alignment_length") < DEFAULT_REPEAT_DISPLAY_BP as f64 {
+            " style=\"display:none\""
+        } else {
+            displayed += 1;
+            ""
+        };
         let _ = write!(
             svg,
-            r##"<line class="repeat-hit" data-aligned-bases="{}" data-identity="{identity:.9}" data-orientation="{orientation}" x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{color}" stroke-opacity="{:.3}"><title>{}</title></line>"##,
+            r##"<line class="repeat-hit" data-aligned-bases="{}" data-identity="{identity:.9}" data-orientation="{orientation}" x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="{color}" stroke-opacity="{:.3}"{hidden}><title>{}</title></line>"##,
             number(hit, "alignment_length") as usize,
             x(qs),
             y(if inverted { te } else { ts }),
@@ -495,6 +522,16 @@ fn repeat_dotplot_svg(data: &Value) -> String {
     svg.push_str("</g>");
     if retained == 0 {
         svg.push_str("<text x=\"320\" y=\"310\" text-anchor=\"middle\" fill=\"#526677\" font-family=\"sans-serif\" font-size=\"13\">No retained off-diagonal alignments</text>");
+    } else {
+        let hidden = if displayed > 0 {
+            " style=\"display:none\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            svg,
+            "<text class=\"repeat-filter-empty\" x=\"320\" y=\"310\" text-anchor=\"middle\" fill=\"#526677\" font-family=\"sans-serif\" font-size=\"13\"{hidden}>No alignments meet the display filter</text>"
+        );
     }
     svg.push_str("</svg>");
     svg
@@ -540,6 +577,46 @@ fn spans(start: f64, end: f64, length: f64, wraps: bool) -> Vec<(f64, f64)> {
     } else {
         vec![(start.clamp(0.0, length), end.clamp(0.0, length))]
     }
+}
+
+fn long_repeat_spans(data: &Value) -> Vec<(f64, f64)> {
+    let length = number(&data["contig"], "length");
+    let mut spans = Vec::new();
+    for hit in array(&data["repeats"], "alignments") {
+        if number(hit, "alignment_length") < DEFAULT_REPEAT_DISPLAY_BP as f64 {
+            continue;
+        }
+        let (qs, qe, ts, te) = (
+            number(hit, "query_start"),
+            number(hit, "query_end"),
+            number(hit, "target_start"),
+            number(hit, "target_end"),
+        );
+        if hit["identity"]
+            .as_f64()
+            .is_none_or(|identity| !identity.is_finite() || !(0.0..=1.0).contains(&identity))
+            || qs < 0.0
+            || ts < 0.0
+            || qs >= qe
+            || ts >= te
+            || qe > length
+            || te > length
+            || (hit["strand"].as_str() != Some("-") && qs == ts && qe == te)
+        {
+            continue;
+        }
+        spans.extend([(qs, qe), (ts, te)]);
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
 }
 
 fn signal_svg(data: &Value) -> String {
@@ -761,12 +838,10 @@ fn signal_svg(data: &Value) -> String {
         svg.push_str("</g>");
     }
     svg.push_str(r##"<g data-signal="repeats" fill="#8b5ab5">"##);
-    for r in array(&data["repeats"], "intervals") {
-        let start = number(r, "start");
-        let end = number(r, "end");
+    for (start, end) in long_repeat_spans(data) {
         let _ = write!(
             svg,
-            r##"<rect x="{:.3}" y="508" width="{:.3}" height="24"><title>Repeat: {:.0}–{:.0}</title></rect>"##,
+            r##"<rect x="{:.3}" y="508" width="{:.3}" height="24"><title>Repeat alignment at least 5 kb: {:.0}–{:.0}</title></rect>"##,
             x(start),
             (x(end) - x(start)).max(0.0),
             start + 1.0,
@@ -814,7 +889,7 @@ function badges(c){let b='';
  if(c.chimera_flag)b+='<span class="badge chimera">Possible chimera</span>';
  if(c.repeat_flag)b+='<span class="badge repeat">Repeat circle</span>';
  if(c.repeat_partial)b+='<span class="badge unknown">Repeat search incomplete</span>';
- if(c.repeat_alignment_count)b+='<span class="badge repeat">'+n(c.repeat_alignment_count)+' repeat alignments · '+n(c.repeat_family_count)+' families</span>';
+ if(c.repeat_alignment_count)b+='<span class="badge">'+n(c.repeat_alignment_count)+' repeat alignments · '+n(c.repeat_family_count)+' families</span>';
  if(c.rp_flag)b+='<span class="badge rp">RP circle</span>';
  if(c.circular===null)b+='<span class="badge unknown">Circular status unknown</span>';return b;
 }
@@ -901,7 +976,28 @@ function renderEvidence(){
 el('variant-filter').onchange=renderEvidence;renderEvidence();
 let details=[['Whole-contig GC',pct(structure.gc_fraction)+'; denominator is canonical A/C/G/T only.'],['GC display',n(gcBins.length)+' windows on a fixed 0–100% axis; undefined windows are gaps. GC and depth use independent display bins on aligned coordinates.'],['Chimera assessment',chimera.status||'Not assessed'],['Chimera method',chimera.method||'Not assessed'],['Taxonomy','Not assessed. GC or coverage shifts alone do not establish a taxonomic chimera. Multi-copy single-copy-gene screening is also not assessed; RP hits are a separate circle-specific check.'],['Mapping-confidence status',variants.mapping_confidence_status||'Not assessed'],['Mapping-confidence scope',variants.mapping_confidence_scope||'The optional tier requires nonsecondary MAPQ ≥10 votes at callable depth ≥10 to corroborate the raw disagreement.'],['Mapping-confidence note',variants.mapping_confidence_note||'Mapping confidence does not establish an assembly error. Base qualities and strand balance are not filtered.'],['Default variant disagreements',n(flagCount)+' all-retained-mapping minority or unsupported sites or alleles. Secondary and low-MAPQ records remain included. The optional confidence annotation does not suppress these flags.'],['Mapping-confident unsupported',n(confidenceEligible?variants.mapping_confident_unsupported_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_unsupported_indels:0)+' small indels.'],['Mapping-confident minority',n(confidenceEligible?variants.mapping_confident_minority_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_minority_indels:0)+' small indels.'],['All retained mappings','Alignment-record allele evidence includes primary, supplementary and secondary mappings without a MAPQ or base-quality filter. Minority evidence may reflect strain mixture, ambiguous mapping or read error. This is an adaptation of the paper workflow, not a bit-identical anvi’o reproduction.'],['Variant support unit',supportUnit(variants.support_unit||'alignment_records_with_circular_index_copy_deduplication')],['Optional confidence support unit',supportUnit(variants.confident_support_unit||'unique_unconflicted_source_reads')],['Coverage and variant depth','The coverage track counts distinct source-read unions. Variant allele depth counts retained alignment observations, so multiple mappings can increase variant depth above plotted coverage. Circular index-copy-equivalent placements count once.'],['All-mapping observed small variants',n(variants.snv_sites)+' SNV sites; '+n(variants.indel_sites)+' indel alleles. Pale bars include low-depth alternatives.'],['All-mapping reference unsupported',n(variants.unsupported_snvs)+' SNVs; '+n(variants.unsupported_indels)+' small indels.'],['All-mapping reference minority',n(variants.minority_snvs)+' SNVs; '+n(variants.minority_indels)+' small indels.'],['All-mapping variant support rule','Callable depth at least '+n(variants.min_callable_depth||10)+'; reference unsupported means zero reference support, reference minority means reference support below 50%, while ≥50% is reference supported. Small indels are 1–'+n(variants.max_indel_length||50)+' bp. No base-quality filter; repetitive/alternative alignments may be ambiguous.'],['All-mapping callable positions',n(variants.callable_bases)+' bases with callable support; '+n(variants.low_depth_sites)+' observed sites below callable depth; '+n(variants.unassessed_sites)+' ambiguous or unassessed sites.'],['All-mapping unsupported variant rate',Number(variants.unsupported_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.unsupported_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.unsupported_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['All-mapping minority variant rate',Number(variants.minority_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.minority_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.minority_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['Alignment observations and ambiguity','Reference and alternate alleles from different retained alignments of the same read both contribute. Other-allele alignment records contribute to callable depth. Indel alignment records without sufficient anchors are shown separately. Conflicting-read counts describe unique source reads with incompatible placements; they are a separate diagnostic and are not added to the alignment-record denominator. Optional confidence annotations use only unique unconflicted source-read votes.'],['Reference fraction interval','Nominal Wilson 95% intervals describe the observed alignment-record fraction. Alternative mappings from a source read are not independent. These intervals are not calibrated confidence intervals for an assembly error and do not model read error or strain mixture.'],['Mapping-confident gene impact',n((variants.mapping_confident_affected_genes||[]).length)+' predicted genes overlap a mapping-confident disagreement; this remains a candidate signal, not proven loss of function.'],['Mapping-confident potential frameshift genes',n((variants.mapping_confident_frameshift_genes||[]).length)+' genes overlap a mapping-confident non-triplet indel.'],['All-mapping gene impact',n((variants.affected_genes||[]).length)+' predicted genes overlap reference-minority or unsupported variants; predicted overlap does not prove loss of function.'],['All-mapping unsupported-variant genes',n((variants.unsupported_genes||[]).length)+' genes overlap a reference-unsupported site.'],['All-mapping minority-variant genes',n((variants.minority_genes||[]).length)+' genes overlap a reference-minority site.'],['All-mapping potential frameshift genes',n((variants.frameshift_genes||[]).length)+' genes overlap a reference-minority or unsupported indel whose length is not divisible by 3; this is a predicted coding effect, not a proven disrupted gene.'],['Repeat assessment',repeats.status||'Not assessed'],['Repeat-covered fraction',(Number(repeats.repeat_fraction||0)*100).toFixed(2)+'% ('+n(repeats.repeat_bases)+' bp)'],['RP assessment',rp.status||'Not assessed'],['Distinct RP families',n(rp.family_count)],['Circular status',data.circular_status===null?'Unknown; circular flags cannot be established':data.circular_status?'Circular':'Linear'],['Display resolution',bins.length?n(bins.length)+' depth bins. Zoom does not reconstruct within-bin values.':'No depth display bins available.'],['Clipping display','Solid orange ticks identify flagged exact sites; dashed ticks identify conservative unsupported junctions. Raw endpoint bins are optional, initially hidden gray context; pooled bin counts are not exact-site clipping fractions.'],['Breakpoint display','Gray markers summarize structural read evidence, including large indels; they are not confirmed bad joins. Red identifies the stricter possible-chimera heuristic. Both are visible by default.'],['Coordinates','Viewer: 1-based inclusive; JSON and TSV: 0-based half-open. Circular deletion ends may exceed contig length in JSON/TSV; this viewer wraps those regions across the origin.'],['Interpretation','Candidate signals. This report does not establish assembly correctness or assess strain phasing.']];el('assessment-details').innerHTML=details.map(([k,v])=>'<div class="assessment-line"><strong>'+esc(k)+': </strong>'+esc(v)+'</div>').join('');
 const repeatPlot=el('repeat-dotplot'),repeatLines=Array.from(repeatPlot.querySelectorAll('.repeat-hit'));
-function filterRepeatPlot(){const minLength=Math.max(0,Number(el('repeat-min-length').value)||0),minIdentity=Math.max(0,Math.min(100,Number(el('repeat-min-identity').value)||0))/100,orientation=el('repeat-orientation').value;let shown=0;for(const line of repeatLines){const visible=Number(line.dataset.alignedBases)>=minLength&&Number(line.dataset.identity)>=minIdentity&&(orientation==='all'||line.dataset.orientation===orientation);line.style.display=visible?'':'none';if(visible)shown++;}el('repeat-visible-count').textContent=n(shown)+' of '+n(repeatLines.length)+' retained alignments shown.';}
+let appliedRepeatFilter={minLength:0,minIdentity:0,orientation:'all'};
+function filterRepeatPlot(){
+ const numeric=value=>Number.isFinite(Number(value))?Number(value):0;
+ const minLength=Math.max(0,numeric(el('repeat-min-length').value)),minIdentity=Math.max(0,Math.min(100,numeric(el('repeat-min-identity').value)))/100,orientation=el('repeat-orientation').value;let shown=0;
+ appliedRepeatFilter={minLength,minIdentity,orientation};
+ for(const line of repeatLines){const visible=Number(line.dataset.alignedBases)>=minLength&&Number(line.dataset.identity)>=minIdentity&&(orientation==='all'||line.dataset.orientation===orientation);line.style.display=visible?'':'none';if(visible)shown++;}
+ const empty=repeatPlot.querySelector('.repeat-filter-empty');if(empty)empty.style.display=shown?'none':'';
+ el('repeat-visible-count').textContent=n(shown)+' of '+n(repeatLines.length)+' retained alignments shown.';
+ const overview=svg.querySelector('[data-signal="repeats"]');
+ if(overview){
+  const spans=[];
+  for(const hit of repeats.alignments||[]){
+   const qs=Number(hit.query_start),qe=Number(hit.query_end),ts=Number(hit.target_start),te=Number(hit.target_end),identity=Number(hit.identity),dir=hit.strand==='-'?'inverted':'direct';
+   if(!(Number(hit.alignment_length)>=minLength)||typeof hit.identity!=='number'||!Number.isFinite(identity)||identity<minIdentity||identity>1||orientation!=='all'&&orientation!==dir||![qs,qe,ts,te].every(Number.isFinite)||qs<0||ts<0||qs>=qe||ts>=te||qe>len||te>len||dir==='direct'&&qs===ts&&qe===te)continue;
+   spans.push([qs,qe],[ts,te]);
+  }
+  spans.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const merged=[];
+  for(const span of spans){const last=merged[merged.length-1];if(last&&span[0]<=last[1])last[1]=Math.max(last[1],span[1]);else merged.push(span.slice());}
+  overview.innerHTML='';
+  for(const [a,b] of merged){const rect=document.createElementNS('http://www.w3.org/2000/svg','rect');for(const [key,value] of Object.entries({x:1000*a/len,y:508,width:1000*(b-a)/len,height:24}))rect.setAttribute(key,value);const title=document.createElementNS('http://www.w3.org/2000/svg','title');title.textContent='Repeat alignment positions '+n(a+1)+'–'+n(b)+'; display minimum '+n(minLength)+' bp';rect.appendChild(title);overview.appendChild(rect);}
+ }
+}
 for(const id of ['repeat-min-length','repeat-min-identity'])el(id).addEventListener('input',filterRepeatPlot);el('repeat-orientation').addEventListener('change',filterRepeatPlot);filterRepeatPlot();
 el('save-repeat-svg').onclick=()=>{
  const copy=repeatPlot.cloneNode(true);for(const [key,value] of Object.entries({viewBox:'-80 -40 720 760',width:720,height:760}))copy.setAttribute(key,value);
@@ -909,6 +1005,7 @@ el('save-repeat-svg').onclick=()=>{
  copy.querySelectorAll('.repeat-hit').forEach(line=>{if(line.style.display==='none')line.remove();});
  for(const [x,color,label] of [[64,'#167d8d','Direct (+)'],[220,'#8753a5','Inverted (−)']]){svgNode(copy,'line',{x1:x,y1:650,x2:x+24,y2:650,stroke:color,'stroke-width':3});svgNode(copy,'text',{x:x+32,y:654,'font-family':'sans-serif','font-size':12},label);}
  svgNode(copy,'text',{x:-36,y:688,'font-family':'sans-serif','font-size':11},'Opacity 0.2–1: 80–100% identity (clamped). Dashed diagonal: guide only; not exhaustive.');
+ svgNode(copy,'text',{x:-36,y:710,'font-family':'sans-serif','font-size':10},'Display minimum '+n(appliedRepeatFilter.minLength)+' bp; '+(100*appliedRepeatFilter.minIdentity).toFixed(1)+'% identity; '+appliedRepeatFilter.orientation+'; '+el('repeat-visible-count').textContent.split(' retained')[0]+' retained pairs shown.');
  saveSvg(copy,'contig-self-alignment.svg');
 };
 // Export axes in a fixed outer canvas. The nested signal SVG keeps the current
@@ -946,7 +1043,7 @@ function signalExport(){
   'Depth: blue mean, pale minimum–maximum; GC: green. Variant bins: gray observed, colored reference minority or unsupported.',
   'Clipping: orange exact-site warnings; dashed unsupported junctions; faint gray optional raw endpoint context.',
   'Breakpoints: gray structural read evidence; red possible chimera. Gray evidence alone does not establish a misassembly.',
-  'Repeat spans: purple; ribosomal-protein genes: teal. Screening signals are not confirmed assembly errors; only enabled tracks are shown.'
+  'Repeat spans: purple, display minimum '+n(appliedRepeatFilter.minLength)+' bp; ribosomal-protein genes: teal. Display filters leave screening flags and measurements unchanged.'
  ].entries())svgNode(notes,'text',{x:left,y:bottom+82+20*i},text);
  return out;
 }
@@ -973,6 +1070,37 @@ mod tests {
         assert!(svg.contains("Identity guide only; not an alignment"));
         assert!(svg.contains("stroke-dasharray=\"5 5\""));
         assert!(svg.contains("95.00% identity; source: exact; family: 1"));
+    }
+
+    #[test]
+    fn repeat_overview_thresholds_individual_matches_before_merging_spans() {
+        let data = json!({"contig":{"length":50000},"repeats":{
+            "flag":true,"repeat_fraction":0.9,
+            "intervals":[{"start":0,"end":50000}],
+            "alignments":[
+                {"query_start":0,"query_end":3000,"target_start":3000,"target_end":6000,"strand":"+","alignment_length":3000,"identity":1.0},
+                {"query_start":3000,"query_end":6000,"target_start":6000,"target_end":9000,"strand":"+","alignment_length":3000,"identity":1.0},
+                {"query_start":0,"query_end":4999,"target_start":5000,"target_end":9999,"strand":"+","alignment_length":4999,"identity":1.0},
+                {"query_start":10000,"query_end":15000,"target_start":20000,"target_end":25000,"strand":"+","alignment_length":5000,"identity":1.0},
+                {"query_start":35000,"query_end":41000,"target_start":42000,"target_end":48000,"strand":"-","alignment_length":6000,"identity":0.9}
+            ]
+        }});
+        assert_eq!(
+            long_repeat_spans(&data),
+            vec![
+                (10000.0, 15000.0),
+                (20000.0, 25000.0),
+                (35000.0, 41000.0),
+                (42000.0, 48000.0)
+            ]
+        );
+        let page = contig_page(&data).unwrap();
+        assert!(page.contains(
+            "id=\"repeat-min-length\" type=\"number\" min=\"0\" step=\"1\" value=\"5000\""
+        ));
+        let plot = repeat_dotplot_svg(&data);
+        assert_eq!(plot.matches("style=\"display:none\"").count(), 4); // Three short pairs and empty-filter message.
+        assert!(plot.contains("data-aligned-bases=\"5000\""));
     }
 
     #[test]
@@ -1198,7 +1326,7 @@ mod tests {
                 write_report(out.path(), &report)
             })?;
             let actual = files(out.path())?;
-            assert_eq!(actual.len(), contigs.len() + 4);
+            assert_eq!(actual.len(), contigs.len() + 6);
             if let Some(expected) = &expected {
                 assert_eq!(&actual, expected);
             } else {
