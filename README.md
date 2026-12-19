@@ -214,6 +214,18 @@ qualities. Coordinate tiles in `pileup/` load only for the inspected region;
 do not change diagnostic counts. Keep `pileup/` with the HTML/assets when copying
 the report. Earlier reports need a new `diag` run to collect read positions.
 
+**Save whole pileup SVG** exports the entire selected window, including every
+packed read row below the scroll area. It loads all indexed evidence for that
+window even when the screen shows a partial subset; missing chunks prevent a
+partial download. Hovering elsewhere during export does not change the saved
+window.
+
+All diagnostic browser interactions are written in Rust and compiled to
+WebAssembly. Reports embed the compiled viewer with generated browser bindings;
+no server, Node or online assets are required. See
+[the viewer build instructions](diagnostics-web/README.md) for source layout and
+regeneration. Normal TurboASM builds use the bundled viewer asset.
+
 **Save current SVG** exports the selected contig region and enabled tracks with
 axis lines, ticks, numeric tick labels and axis titles. Coverage, GC and variant
 counts retain their separate scales. **Save repeat SVG** includes both axes and

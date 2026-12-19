@@ -1,8 +1,8 @@
 //! Offline, one-contig-at-a-time diagnostic viewer.
 //!
-//! Rust renders the signal tracks as SVG. The small, local browser script only
-//! selects contigs, changes the visible coordinate range and inspects bins; no
-//! mapping, gene calling or diagnostic decisions run in the browser.
+//! Rust renders the signal tracks as SVG and compiles the browser interactions
+//! to WebAssembly. Generated browser bindings are embedded with the module, so
+//! the report works offline without fetching a Wasm file or running a server.
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -11,6 +11,61 @@ use serde_json::{Value, json};
 use std::{fmt::Write as _, fs, path::Path};
 
 const DEFAULT_REPEAT_DISPLAY_BP: usize = 5_000;
+
+/// This asset contains only compiled Rust Wasm and wasm-bindgen's generated
+/// browser bindings. Rebuild with tools/build-diagnostics-web; normal assembler
+/// builds do not need a Wasm toolchain, Node, or a network connection.
+const BROWSER_BUNDLE: &[u8] = include_bytes!("browser.bundle");
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let bits = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(DIGITS[((bits >> 18) & 63) as usize] as char);
+        out.push(DIGITS[((bits >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            DIGITS[((bits >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            DIGITS[(bits & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn browser_script() -> Result<String> {
+    anyhow::ensure!(
+        BROWSER_BUNDLE.len() >= 12 && &BROWSER_BUNDLE[..8] == b"TASMUI01",
+        "invalid embedded diagnostic viewer"
+    );
+    let bindings_length = u32::from_le_bytes(BROWSER_BUNDLE[8..12].try_into().unwrap()) as usize;
+    let boundary = 12usize
+        .checked_add(bindings_length)
+        .context("invalid diagnostic binding size")?;
+    anyhow::ensure!(
+        boundary < BROWSER_BUNDLE.len(),
+        "incomplete embedded diagnostic viewer"
+    );
+    let bindings = std::str::from_utf8(&BROWSER_BUNDLE[12..boundary])?;
+    let wasm = &BROWSER_BUNDLE[boundary..];
+    anyhow::ensure!(
+        wasm.starts_with(b"\0asm\x01\0\0\0"),
+        "invalid embedded diagnostic Wasm"
+    );
+    // Browser bootstrapping only. Passing bytes directly avoids fetch(), which
+    // is blocked for local file:// modules in several browsers.
+    Ok(format!(
+        "// Generated from diagnostics-web Rust sources. Do not edit.\n{bindings}\ntry {{ wasm_bindgen.initSync({{module:Uint8Array.from(atob(\"{}\"),c=>c.charCodeAt(0))}}); }} catch(error) {{ console.error(error); const p=document.createElement('p');p.textContent='The diagnostic viewer could not start. Please open this report in a browser with WebAssembly support.';p.setAttribute('role','alert');document.body.prepend(p); }}\n",
+        base64(wasm)
+    ))
+}
 
 #[derive(Serialize)]
 struct Summary {
@@ -44,12 +99,7 @@ pub fn write_report(out: &Path, report: &super::DiagnosticsReport) -> Result<()>
     fs::create_dir_all(out.join("assets"))?;
     fs::create_dir_all(out.join("contigs"))?;
     fs::write(out.join("assets/report.css"), STYLE)?;
-    fs::write(out.join("assets/index.js"), INDEX_SCRIPT)?;
-    fs::write(out.join("assets/viewer.js"), VIEWER_SCRIPT)?;
-    fs::write(
-        out.join("assets/pileup.js"),
-        include_str!("pileup_viewer.js"),
-    )?;
+    fs::write(out.join("assets/diagnostics.js"), browser_script()?)?;
     fs::write(out.join("assets/pileup.css"), include_str!("pileup.css"))?;
     // Each page owns its temporary JSON/SVG and a distinct numeric path. Keep
     // indexed collection order so the summary and default selection are stable
@@ -206,7 +256,7 @@ fn index_page(summaries: &Value, notes: &Value) -> Result<String> {
 <div id="method-details"></div><p><a href="report.json">Machine-readable report</a></p></details>
 </aside><main class="selected-contig"><iframe id="viewer" title="Selected contig diagnostics"></iframe><noscript>This report needs JavaScript for contig selection. Individual views are in the contigs folder.</noscript></main>
 <script id="summary-data" type="application/json">{}</script><script id="method-data" type="application/json">{}</script>
-<script src="assets/index.js"></script></body></html>"##,
+<script src="assets/diagnostics.js"></script></body></html>"##,
         script_json(summaries)?,
         script_json(notes)?
     ))
@@ -253,7 +303,7 @@ fn contig_page(data: &Value) -> Result<String> {
 <div id="x-axis" class="x-axis"></div><p id="hover-status" class="small hover-status" aria-live="off">Move over the plot to inspect a coordinate.</p>
 <section id="pileup-panel" class="pileup-panel" hidden aria-labelledby="pileup-heading"><h2 id="pileup-heading">Read-position pileup</h2>
 <p class="small muted">Pause over coverage to preview nearby reads; click coverage to pin the window. Gray: aligned blocks; red: clipped ends; blue: indels; teal: supplementary placements. Dashed/light: secondary or MAPQ 0 evidence. Nonoverlapping reads share rows. Positions and CIGAR geometry only; no base letters or quality shading.</p>
-<div class="pileup-controls"><label for="pileup-window">Window</label><select id="pileup-window"><option value="1000">1 kb</option><option value="5000" selected>5 kb</option><option value="10000">10 kb</option><option value="25000">25 kb</option><option value="50000">50 kb</option></select><button id="pileup-unpin">Follow hover</button><button id="pileup-load-more" hidden>Load more alignments</button></div>
+<div class="pileup-controls"><label for="pileup-window">Window</label><select id="pileup-window"><option value="1000">1 kb</option><option value="5000" selected>5 kb</option><option value="10000">10 kb</option><option value="25000">25 kb</option><option value="50000">50 kb</option></select><button id="pileup-unpin">Follow hover</button><button id="pileup-load-more" hidden>Load more alignments</button><button id="pileup-save-svg" disabled>Save whole pileup SVG</button></div><p id="pileup-export-status" class="small muted" aria-live="polite"></p>
 <p id="pileup-status" class="small pileup-status" aria-live="polite">Hover over the coverage plot to inspect a local pileup.</p>
 <div id="pileup-scroll" class="pileup-scroll"><svg id="pileup-plot" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Local read alignment positions"></svg></div>
 <p id="pileup-read-details" class="small muted pileup-read-details" aria-live="polite">Move over a read to inspect its coordinates, strand, mapping role and clipping.</p></section>
@@ -261,7 +311,7 @@ fn contig_page(data: &Value) -> Result<String> {
 {repeat_panel}
 <details open><summary>Evidence intervals and gene hits</summary><div id="evidence"></div></details>
 <details><summary>Assessment details</summary><div id="assessment-details"></div></details>
-</section></div><script id="contig-data" type="application/json">{}</script><script src="../assets/viewer.js"></script><script src="../assets/pileup.js"></script></body></html>"##,
+</section></div><script id="contig-data" type="application/json">{}</script><script src="../assets/diagnostics.js"></script></body></html>"##,
         escape_html(name),
         escape_html(name),
         script_json(data)?
@@ -872,185 +922,6 @@ const STYLE: &str = r##"
 :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#23364a;background:#f5f8fb;font-size:14px;color-scheme:light}*{box-sizing:border-box}body{margin:0}h1{font-size:1.5rem;line-height:1.3;margin:0 0 12px;overflow-wrap:anywhere}h2{font-size:1.03rem;margin:0 0 12px}p{line-height:1.5;margin:8px 0 14px}button,input,select{font:inherit}button,input[type=search],input[type=number],select{border:1px solid #b7c6d4;border-radius:5px;background:white;color:#23364a;padding:8px;max-width:100%}button{cursor:pointer}button:hover{background:#eaf3fa}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #8bb9da;outline-offset:2px}input[type=search],input[type=number],select{width:100%}label{display:block;margin:9px 0 5px;line-height:1.4}input[type=checkbox]{vertical-align:middle;margin-right:7px;accent-color:#17669b}.small{font-size:.85rem}.muted{color:#5c6b7b}.caution{color:#714b1e;background:#fff7e6;padding:10px;border-radius:5px}.index-page{display:grid;grid-template-columns:300px minmax(0,1fr);height:100vh;overflow:hidden}.contig-sidebar{padding:24px 18px;overflow:auto;background:#fff;border-right:1px solid #d7e1ea}.selected-contig{min-width:0;height:100vh}.selected-contig iframe{width:100%;height:100%;border:0}.contig-list{display:flex;flex-direction:column;gap:5px}.contig-button{width:100%;text-align:left;background:#f9fbfd;padding:10px;border-color:#d8e1e9}.contig-button[aria-current=true]{background:#e5f1fa;border-color:#17669b;box-shadow:inset 3px 0 #17669b}.contig-button strong{display:block;overflow-wrap:anywhere;font-size:.92rem;margin-bottom:5px}.contig-button span{font-size:.79rem}.contig-button .badges{margin-top:5px}.badges{display:flex;gap:5px;flex-wrap:wrap}.badge{font-size:.76rem;padding:3px 7px;border-radius:4px;background:#edf2f7;color:#445367}.badge.gap{background:#fbe7e9;color:#a02d3a}.badge.clip{background:#fff0db;color:#925009}.badge.repeat{background:#f0e8f8;color:#714597}.badge.ambiguous{background:#e7edf4;color:#475b70}.evidence-note{background:#eef3f7;padding:10px;border-radius:5px;color:#475b70}.badge.variant{background:#f7e7ef;color:#9a3854}.badge.chimera{background:#f9e4e9;color:#a12d46}.badge.rp{background:#dff2ed;color:#186356}.badge.unknown{background:#f0f0f0;color:#626262}.methods{margin-top:22px;border-top:1px solid #d7e1ea;padding-top:14px}.methods p{font-size:.85rem}.methods a{color:#17669b}.methods pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.78rem}summary{cursor:pointer;font-weight:600;line-height:1.5}.contig-page{padding:24px}.contig-page header{margin-bottom:24px}.contig-page header p{color:#53667a}.viewer-layout{display:grid;grid-template-columns:215px minmax(0,1fr);gap:30px}.inspection-controls{padding:18px;background:#fff;border:1px solid #d7e1ea;border-radius:8px;align-self:start}.inspection-controls h2:not(:first-child){margin-top:25px}.inspection-controls .small{line-height:1.45}.button-row{display:flex;gap:6px;margin-top:8px}.button-row button{flex:1;font-size:.8rem;padding:7px 5px}.swatch{display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:2px;vertical-align:baseline}.coverage{background:#17669b}.gc{background:#397d47}.chimera{background:#ad3449}.snvs{background:#a13d52}.indels{background:#704fa2}.gaps{background:#cf3f4e}.clips{background:#c36a10}.repeats{background:#8b5ab5}.rp{background:#268478}.plot-panel{min-width:0;background:#fff;border:1px solid #d7e1ea;border-radius:8px;padding:20px}.plot-row{display:flex;margin-top:18px;height:600px}.track-labels{position:relative;width:74px;flex-shrink:0;color:#5b6c7e;font-size:.77rem}.track-labels span{position:absolute;right:9px}.depth-max{top:3px}.depth-half{top:80px}.depth-zero{top:158px}.gc-max{top:183px}.gc-half{top:233px}.gc-zero{top:283px}.gap-label{top:313px}.clip-label{top:353px}.chimera-label{top:393px}.snv-label{top:433px}.indel-label{top:473px}.repeat-label{top:513px}.rp-label{top:553px}.plot-shell{position:relative;min-width:0;flex:1;touch-action:none;cursor:crosshair}.plot-shell svg{display:block;width:100%;height:600px;overflow:hidden}.plot-shell.dragging{cursor:grabbing}.plot-tooltip{position:absolute;z-index:2;pointer-events:none;background:#203548;color:white;padding:7px 9px;border-radius:5px;font-size:.78rem;line-height:1.5;box-shadow:0 2px 8px #0002;white-space:pre-line;max-width:250px}.x-axis{display:flex;justify-content:space-between;margin-left:74px;font-size:.75rem;color:#5b6c7e;padding-top:7px;gap:5px}.hover-status{min-height:2.8em;color:#53667a;margin-left:74px}.plot-panel details{border-top:1px solid #e0e7ee;margin-top:18px;padding-top:14px}.evidence-group{margin:16px 0 24px;overflow:auto}.evidence-group h3{font-size:.95rem;margin:10px 0}.evidence-group table{border-collapse:collapse;width:100%;font-size:.82rem}.evidence-group th,.evidence-group td{text-align:left;border-bottom:1px solid #e5ebf0;padding:8px 9px;white-space:nowrap}.evidence-group th{color:#54677a;background:#f6f9fc}.evidence-group button{font-size:.8rem;padding:3px 6px}.assessment-line{padding:8px 0;border-bottom:1px solid #e5ebf0;line-height:1.5;overflow-wrap:anywhere}.error{color:#b0283a;padding:20px}#more{width:100%;margin-top:10px}a{color:#17669b}@media(max-width:1050px){.index-page{grid-template-columns:240px minmax(0,1fr)}.viewer-layout{grid-template-columns:1fr;gap:18px}.inspection-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px}.inspection-controls h2,.inspection-controls p,.inspection-controls .button-row,.inspection-controls>button{grid-column:1/-1}.inspection-controls h2:not(:first-child){margin-top:12px}.contig-page{padding:18px}.plot-panel{padding:14px}}@media(max-width:650px){.index-page{grid-template-columns:1fr;grid-template-rows:260px minmax(0,1fr)}.contig-sidebar{border-right:0;border-bottom:1px solid #d7e1ea;padding:14px}.selected-contig{height:auto;min-height:0}.contig-sidebar>h1{font-size:1.2rem}.contig-sidebar>p,.contig-sidebar>.methods{display:none}.contig-list{max-height:100px;overflow:auto}.filter-grid{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.filter-grid label{font-size:.8rem;margin:4px 0}.filter-grid select{width:auto;font-size:.8rem}.contig-page{padding:12px}.plot-panel{padding:10px}.track-labels{width:60px}.x-axis,.hover-status{margin-left:60px}.x-axis span:nth-child(2),.x-axis span:nth-child(4){display:none}}@media print{.index-page{display:block;height:auto;overflow:visible}.contig-sidebar{display:none}.selected-contig{height:100vh}.inspection-controls{display:none}.viewer-layout{display:block}.contig-page{padding:0}.plot-panel{border:0}button{display:none}}
 "##;
 
-const INDEX_SCRIPT: &str = r##"
-(()=>{'use strict';
-const all=JSON.parse(document.getElementById('summary-data').textContent), meta=JSON.parse(document.getElementById('method-data').textContent);
-const el=id=>document.getElementById(id), n=x=>Number(x||0).toLocaleString(), esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let selected=-1, limit=200;
-const variantCount=c=>Number(c.variant_flags||0), confidentCount=c=>c.variant_confidence_eligible===true?Number(c.mapping_confident_flags||0):0;
-const count=c=>Number(c.gaps>0)+Number(c.clips>0||c.unsupported_junctions>0)+Number(variantCount(c)>0)+Number(c.chimera_flag)+Number(c.repeat_flag)+Number(c.rp_flag);
-function badges(c){let b='';
- if(c.gaps)b+='<span class="badge gap">'+n(c.gaps)+' gap'+(c.gaps===1?'':'s')+'</span>';
- if(c.clips)b+='<span class="badge clip">'+n(c.clips)+' exact clip'+(c.clips===1?'':'s')+'</span>';
- if(c.unsupported_junctions)b+='<span class="badge clip">'+n(c.unsupported_junctions)+' unsupported junction'+(c.unsupported_junctions===1?'':'s')+'</span>';
- if(variantCount(c))b+='<span class="badge variant">'+n(variantCount(c))+' all-mapping disagreement'+(variantCount(c)===1?'':'s')+'</span>';
- if(confidentCount(c))b+='<span class="badge ambiguous">'+n(confidentCount(c))+' optional mapping-confident</span>';
- if(c.ambiguous_variant_sites)b+='<span class="badge ambiguous">'+n(c.ambiguous_variant_sites)+' · '+(c.variant_confidence_eligible?'Ambiguous mapping evidence':'Mapping confidence unassessed')+'</span>';
- if(c.chimera_flag)b+='<span class="badge chimera">Possible chimera</span>';
- if(c.repeat_flag)b+='<span class="badge repeat">Repeat circle</span>';
- if(c.repeat_partial)b+='<span class="badge unknown">Repeat search incomplete</span>';
- if(c.repeat_alignment_count)b+='<span class="badge">'+n(c.repeat_alignment_count)+' repeat alignments · '+n(c.repeat_family_count)+' families</span>';
- if(c.rp_flag)b+='<span class="badge rp">RP circle</span>';
- if(c.circular===null)b+='<span class="badge unknown">Circular status unknown</span>';return b;
-}
-function choose(c){selected=c.index;el('viewer').src='contigs/'+String(c.index).padStart(8,'0')+'.html';document.querySelectorAll('.contig-button').forEach(b=>b.setAttribute('aria-current',String(Number(b.dataset.index)===selected)));}
-function signal(c,f){return f==='all'||f==='gap'&&c.gaps>0||f==='clip'&&(c.clips>0||c.unsupported_junctions>0)||f==='variant'&&variantCount(c)>0||f==='confident'&&confidentCount(c)>0||f==='ambiguous'&&c.ambiguous_variant_sites>0||f==='raw'&&c.raw_variant_flags>0||f==='observed'&&(c.snvs>0||c.small_indels>0)||f==='chimera'&&c.chimera_flag||f==='breakpoint'&&c.breakpoints>0||f==='repeat'&&c.repeat_flag||f==='self-repeat'&&c.repeat_alignment_count>0||f==='incomplete'&&c.repeat_partial||f==='rp'&&c.rp_flag||f==='unknown'&&c.circular===null;}
-function render(){let q=el('search').value.toLowerCase(), f=el('signal-filter').value;let rows=all.filter(c=>c.id.toLowerCase().includes(q)&&(!el('flagged').checked||count(c)>0)&&signal(c,f));const s=el('sort').value;rows.sort((a,b)=>s==='name'?a.id.localeCompare(b.id):s==='depth'?b.depth-a.depth||a.index-b.index:s==='length'?b.length-a.length||a.index-b.index:count(b)-count(a)||b.length-a.length||a.index-b.index);el('shown').textContent=n(rows.length)+' of '+n(all.length)+' contigs'+(rows.length>limit?' · showing first '+n(limit):'');el('contig-list').innerHTML=rows.slice(0,limit).map(c=>'<button class="contig-button" data-index="'+c.index+'" aria-current="'+(c.index===selected)+'"><strong>'+esc(c.id)+'</strong><span>'+n(c.length)+' bp · '+c.depth.toFixed(1)+'× · '+(typeof c.gc_fraction==='number'?(100*c.gc_fraction).toFixed(1)+'% GC · ':'')+(c.circular===null?'unknown':c.circular?'circular':'linear')+'</span><span class="badges">'+badges(c)+'</span></button>').join('');el('more').hidden=rows.length<=limit;el('contig-list').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(all[Number(b.dataset.index)]));if(selected<0&&rows.length)choose(rows[0]);}
-el('dataset').textContent=n(meta.input_reads)+' reads · '+n(meta.assembly_bases)+' assembled bases · '+n(all.filter(c=>count(c)>0).length)+' flagged contigs';
-const methods=el('method-details');const policy=document.createElement('p');policy.textContent=meta.coverage_policy||'';methods.appendChild(policy);for(const note of meta.notes||[]){const p=document.createElement('p');p.textContent=note;methods.appendChild(p);}if(typeof meta.paper==='string'&&/^https:\/\//.test(meta.paper)){const a=document.createElement('a');a.href=meta.paper;a.textContent='Paper';a.target='_blank';a.rel='noreferrer';methods.appendChild(a);}const conf=document.createElement('pre');conf.textContent=JSON.stringify(meta.config,null,2);methods.appendChild(conf);
-for(const id of ['search','flagged','signal-filter','sort'])el(id).addEventListener(id==='search'?'input':'change',()=>{if(id==='signal-filter'&&['ambiguous','raw','observed','self-repeat'].includes(el(id).value))el('flagged').checked=false;limit=200;render();});el('more').onclick=()=>{limit+=200;render();};render();if(!all.length)el('shown').textContent='No contigs are available.';
-})();
-"##;
-
-const VIEWER_SCRIPT: &str = r##"
-(()=>{'use strict';
-const data=JSON.parse(document.getElementById('contig-data').textContent), c=data.contig, rp=data.rp||{}, repeats=data.repeats||{}, structure=data.structure||{}, chimera=structure.chimera||{}, variants=data.variants||{};
-const el=id=>document.getElementById(id), n=x=>Number(x||0).toLocaleString(), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const pct=x=>typeof x==='number'&&Number.isFinite(x)?(x*100).toFixed(2)+'%':'Not assessed', depth=x=>typeof x==='number'&&Number.isFinite(x)?x.toFixed(2)+'×':'Not assessed';
-const len=Math.max(1,Number(c.length)||1), svg=el('signal-plot'), plotHeight=Number(svg.dataset.plotHeight)||600, shell=el('plot-shell'), bins=c.depth_bins||[], gcBins=structure.gc_bins||[], variantBins=variants.bins||[], gaps=c.zero_coverage_gaps||[], clips=(c.paper_clipping_events||[]).filter(x=>x.flag), conservative=c.clipping_alarms||[], candidates=chimera.candidates||[], hits=rp.hits||[], intervals=repeats.intervals||[];
-const confidenceEligible=variants.mapping_confidence_eligible===true;
-const flagCount=Number(variants.minority_snvs||0)+Number(variants.unsupported_snvs||0)+Number(variants.minority_indels||0)+Number(variants.unsupported_indels||0);
-const confidentFlagCount=confidenceEligible?Number(variants.mapping_confident_minority_snvs||0)+Number(variants.mapping_confident_unsupported_snvs||0)+Number(variants.mapping_confident_minority_indels||0)+Number(variants.mapping_confident_unsupported_indels||0):0;
-const confidentSite=x=>confidenceEligible&&x.mapping_confident_disagreement===true, ambiguousSite=x=>x.ambiguous_mapping_evidence===true;
-let first=0,last=len,drag=null;
-el('contig-metrics').textContent=n(c.length)+' bp · mean depth '+Number(c.mean_depth||0).toFixed(2)+'× · GC '+pct(structure.gc_fraction)+' · '+n(data.gene_count)+' predicted genes · '+(data.circular_status===null?'circular status unknown':data.circular_status?'circular':'linear');
-let badges='';
-if(gaps.length)badges+='<span class="badge gap">'+n(gaps.length)+' zero-coverage gap'+(gaps.length===1?'':'s')+'</span>';
-if(clips.length)badges+='<span class="badge clip">'+n(clips.length)+' flagged exact clipping site'+(clips.length===1?'':'s')+'</span>';
-if(conservative.length)badges+='<span class="badge clip">'+n(conservative.length)+' unsupported junction'+(conservative.length===1?'':'s')+'</span>';
-if(flagCount)badges+='<span class="badge variant">'+n(flagCount)+' all-mapping disagreement'+(flagCount===1?'':'s')+'</span>';
-if(confidentFlagCount)badges+='<span class="badge ambiguous">'+n(confidentFlagCount)+' optional mapping-confident</span>';
-if(variants.ambiguous_evidence_sites)badges+='<span class="badge ambiguous">'+n(variants.ambiguous_evidence_sites)+' · '+(confidenceEligible?'Ambiguous mapping evidence':'Mapping confidence unassessed')+'</span>';
-if(chimera.flag)badges+='<span class="badge chimera">Possible chimera</span>';
-if(repeats.flag)badges+='<span class="badge repeat">Repeat-rich circle</span>';
-if(String(repeats.status||'').startsWith('partial:')||repeats.detail_complete===false)badges+='<span class="badge unknown">Repeat search incomplete</span>';
-if(rp.flag)badges+='<span class="badge rp">RP circle · '+n(rp.family_count)+' families</span>';
-if(data.circular_status===null)badges+='<span class="badge unknown">Circular flags not assessed · topology unknown</span>';
-if(!badges)badges='<span class="badge">No screening flag</span>';el('flag-badges').innerHTML=badges;
-el('variant-confidence-status').textContent='All retained mappings: '+n(flagCount)+' minority / unsupported sites or alleles. Secondary reference and alternate alignment records both contribute. '+(confidenceEligible?'Optional mapping-confident subset: '+n(confidentFlagCount)+' corroborated disagreements. ':'Only the optional mapping-confidence tier is unassessed; all-mapping counts and flags remain active. ')+(variants.mapping_confidence_note||'The optional tier uses unique unconflicted nonsecondary MAPQ ≥10 source-read votes. Neither view confirms an assembly error.');
-const max=Number(svg.dataset.maxDepth||1);document.querySelector('.depth-max').textContent=n(max)+'×';document.querySelector('.depth-half').textContent=n(max/2)+'×';
-function view(a,b){let width=Math.min(len,Math.max(1,b-a));a=Math.max(0,Math.min(len-width,a));first=a;last=a+width;svg.setAttribute('viewBox',(1000*first/len)+' 0 '+(1000*width/len)+' '+plotHeight);el('from').value=Math.floor(first)+1;el('to').value=Math.min(len,Math.ceil(last));el('view-range').textContent='Bases '+n(Math.floor(first)+1)+'–'+n(Math.ceil(last))+' · '+n(Math.ceil(width))+' bp shown';el('x-axis').innerHTML=Array.from({length:5},(_,i)=>'<span>'+n(Math.min(len,Math.floor(first+(width-1)*i/4)+1))+'</span>').join('');}
-function focus(a,b){let width=Math.max(100,b-a);view((a+b)/2-width*.7,(a+b)/2+width*.7);shell.scrollIntoView({block:'nearest',behavior:'smooth'});}
-function zoom(factor,center=(first+last)/2){const width=last-first, left=(center-first)/width,newWidth=width*factor;view(center-newWidth*left,center+newWidth*(1-left));}
-el('apply').onclick=()=>{const a=Number(el('from').value),b=Number(el('to').value);if(Number.isFinite(a)&&Number.isFinite(b)&&a>=1&&b>=a)view(a-1,b);};el('reset').onclick=()=>view(0,len);el('zoom-in').onclick=()=>zoom(.5);el('zoom-out').onclick=()=>zoom(2);el('pan-left').onclick=()=>view(first-(last-first)*.4,last-(last-first)*.4);el('pan-right').onclick=()=>view(first+(last-first)*.4,last+(last-first)*.4);
-for(const control of document.querySelectorAll('[data-track]')){control.onchange=()=>{const g=svg.querySelector('[data-signal="'+control.dataset.track+'"]');if(g)g.style.display=control.checked?'':'none';};control.onchange();}
-function findBin(list,pos){let lo=0,hi=list.length;while(lo<hi){let m=(lo+hi)>>1;if(list[m].end<=pos)lo=m+1;else hi=m;}const b=list[lo];return b&&b.start<=pos&&pos<b.end?b:null;}
-function coordinate(e){const r=shell.getBoundingClientRect();return Math.max(first,Math.min(last,first+(e.clientX-r.left)/r.width*(last-first)));}
-shell.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY>0?1.25:.8,coordinate(e));},{passive:false});
-shell.addEventListener('pointerdown',e=>{if(e.button!==0)return;drag={x:e.clientX,a:first,b:last};shell.setPointerCapture(e.pointerId);shell.classList.add('dragging');});
-shell.addEventListener('pointerup',()=>{drag=null;shell.classList.remove('dragging');});shell.addEventListener('pointercancel',()=>{drag=null;shell.classList.remove('dragging');});
-shell.addEventListener('pointermove',e=>{if(drag){const d=(e.clientX-drag.x)/shell.getBoundingClientRect().width*(drag.b-drag.a);view(drag.a-d,drag.b-d);return;}
- const pos=Math.min(len-1,Math.floor(coordinate(e))),b=findBin(bins,pos),g=findBin(gcBins,pos),v=findBin(variantBins,pos),cross=el('crosshair');cross.setAttribute('d','M'+(1000*pos/len)+' 0V'+plotHeight);cross.setAttribute('visibility','visible');let text='Base '+n(pos+1);
- if(b)text+='\nDepth bin '+n(b.start+1)+'–'+n(b.end)+': mean '+Number(b.mean_depth||0).toFixed(2)+'×; min–max '+n(b.min_depth)+'–'+n(b.max_depth)+'×';
- if(g)text+='\nGC '+pct(g.gc_fraction)+' in '+n(g.start+1)+'–'+n(g.end)+' ('+n(g.canonical_bases)+' canonical bases)';
- if(el('show-raw-clips').checked&&b&&b.clipped_reads)text+='\nRaw context: '+n(b.clipped_reads)+' reads with endpoints anywhere in this bin (not an exact-site clipping fraction)';
- if(v)text+='\nVariants in display bin: '+n(v.snv_sites)+' SNV sites, '+n(v.indel_sites)+' indel alleles; '+n(Number(v.minority_snvs||0)+Number(v.unsupported_snvs||0)+Number(v.minority_indels||0)+Number(v.unsupported_indels||0))+' raw minority / unsupported; '+n(confidenceEligible?Number(v.mapping_confident_minority_snvs||0)+Number(v.mapping_confident_unsupported_snvs||0)+Number(v.mapping_confident_minority_indels||0)+Number(v.mapping_confident_unsupported_indels||0):0)+' mapping-confident disagreements; '+n(v.ambiguous_evidence_sites)+' ambiguous mapping evidence';
- el('hover-status').textContent=text.replace(/\n/g,' · ');const tip=el('tooltip');tip.textContent=text;tip.hidden=false;const r=shell.getBoundingClientRect();tip.style.left=Math.max(0,Math.min(r.width-270,e.clientX-r.left+12))+'px';tip.style.top=Math.max(0,Math.min(plotHeight-150,e.clientY-r.top+12))+'px';
-});
-shell.addEventListener('pointerleave',()=>{if(!drag){el('tooltip').hidden=true;el('crosshair').setAttribute('visibility','hidden');}});
-function regionButton(a,b,wrap){a=Number(a);b=Number(b);wrap=Boolean(wrap)||b>len;const end=wrap?((b%len)+len)%len:b,label=n(a+1)+'–'+n(wrap&&end===0?len:end)+(wrap?' (across origin)':'');return '<button data-a="'+a+'" data-b="'+end+'" data-wrap="'+wrap+'">'+label+'</button>';}
-function variantRegion(x){const end=Number(x.end),a=Number(x.position)||0;return regionButton(a,Number.isFinite(end)&&end!==a?end:a+1,Boolean(x.wraps_origin));}
-function table(title,heads,rows){return '<section class="evidence-group"><h3>'+esc(title)+'</h3>'+(rows.length?'<table><thead><tr>'+heads.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.slice(0,500).map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>'+(rows.length>500?'<p class="small">First 500 matching entries shown. Full small-variant evidence is in small_variants.tsv; structural evidence is in report.json.</p>':''):'<p class="small muted">No entries.</p>')+'</section>';}
-const supportUnit=u=>u==='alignment_records_with_circular_index_copy_deduplication'?'Retained alignment observations; equivalent artificial circular-index copies count once':u==='unique_unconflicted_source_reads'?'Unique source reads with unconflicted allele support':String(u||'Not assessed');
-const supportLabel=s=>s==='unsupported'?'Reference unsupported':s==='minority'?'Reference minority (<50%)':s==='majority'?'Reference supported (≥50%)':s==='low_depth'?'Below callable depth':s==='ambiguous_reference'?'Ambiguous reference':s==='unassessed_conflicting'?'Unassessed: conflicting allele placements':s==='unassessed_anchors'?'Unassessed: insufficient indel anchors':String(s||'Not assessed').replace(/_/g,' ');
-const confidenceReason=x=>({partitioned_reference:'reference mapping ranks are partitioned',unassessed_conflicting:'conflicting allele placements',ambiguous_reference:'ambiguous reference',no_confident_votes:'no nonsecondary MAPQ ≥10 votes',low_confident_depth:'nonsecondary MAPQ ≥10 depth below the callable threshold',discordant_confident_support:'nonsecondary MAPQ ≥10 votes do not corroborate raw support',reference_supported:'reference supported by qualifying votes'}[x.confidence]||'qualifying support not established');
-const confidenceLabel=x=>confidentSite(x)?'Mapping-confident disagreement':x.confidence==='partitioned_reference'||!confidenceEligible?'Mapping confidence unassessed (partitioned reference or unavailable)':ambiguousSite(x)?'Ambiguous mapping evidence · '+confidenceReason(x):x.confidence==='unassessed_conflicting'?'Unassessed: conflicting allele placements':x.confidence==='ambiguous_reference'?'Ambiguous reference':'No mapping-confident disagreement';
-
-const confidentSupport=x=>(confidenceEligible?'':'Panel-local only; global tier not assessed · ')+supportLabel(x.confident_support);
-function acceptedSite(x){const f=el('variant-filter').value,kind=String(x.support||'');return f==='confident'&&confidentSite(x)||f==='ambiguous'&&ambiguousSite(x)||f==='all'||f==='flagged'&&(kind==='minority'||kind==='unsupported')||f==='unsupported'&&kind==='unsupported'||f==='minority'&&kind==='minority'||f==='low_depth'&&kind==='low_depth'||f==='unassessed'&&(!['unsupported','minority','majority','low_depth'].includes(kind)||['unassessed_conflicting','ambiguous_reference','partitioned_reference'].includes(x.confidence));}
-
-function renderEvidence(){
- let evidence=table('Zero-coverage intervals >1 kb',['Region','Length','Context'],gaps.map(g=>[regionButton(g.start,g.end,g.wraps_origin),n(g.length)+' bp',g.wraps_origin?'Origin crossing':g.terminal?'Terminal':'Internal']));
- evidence+=table('Flagged exact clipping sites',['Position','Clipped reads / depth','Clipping fraction'],clips.map(x=>[regionButton(x.position,x.position+1,false),n(x.clipped_reads)+' / '+n(x.depth),pct(x.clipping_fraction)]));
- evidence+=table('Conservative clipping alarms',['Position','Clipped / nearby reads','Spanning reads','Fraction','Ambiguous clipped reads'],conservative.map(x=>[regionButton(x.position,x.position+1,false),n(x.clipped_reads)+' / '+n(x.nearby_reads),n(x.spanning_reads),pct(x.clipping_fraction),n(x.ambiguous_clipped_reads)+(x.uncertain?' · uncertain':'')]));
- evidence+=table('Chimera screening and structural breakpoints',['Region','Assessment','Read evidence','GC left → right','GC difference','Depth left → right','Depth ratio','Signals'],candidates.map(x=>[regionButton(x.start,x.end,x.wraps_origin),esc(x.possible_chimera?'Possible chimera':x.unsupported_junction?'Unsupported junction':'Structural evidence')+(x.uncertain?' · uncertain':'')+(x.terminal?' · terminal':''),n(x.support_reads)+' support; '+(x.spanning_reads===null?'spanning not assessed':n(x.spanning_reads)+' spanning')+'; '+n(x.ambiguous_reads)+' ambiguous',pct(x.left_gc)+' → '+pct(x.right_gc),typeof x.gc_delta==='number'?(100*x.gc_delta).toFixed(2)+' percentage points':'Not assessed',depth(x.left_depth)+' → '+depth(x.right_depth),typeof x.depth_ratio==='number'?x.depth_ratio.toFixed(2)+'×':'Not assessed',esc((x.evidence||[]).join('; '))]));
- const sites=(variants.sites||[]).filter(acceptedSite);
- evidence+=table('Small-variant examples (complete evidence in linked TSV)',['Position / region','Type','Reference → alternate','All retained mappings support class','Optional mapping-confidence annotation','Optional nonsecondary MAPQ ≥10 support class','Optional unique-read ref / alt / other / depth','All mappings ref / callable records','Alternate records','Other-allele records','Unanchored records','All mappings A / C / G / T (SNVs)','Unknown records / conflicting unique reads / ambiguous records','Affected genes / indel length'],sites.map(x=>[variantRegion(x),esc(x.kind),esc(x.reference)+' → '+esc(x.alternate),esc(supportLabel(x.support))+(x.reference_fraction_ci95?' (alignment-record fraction, nominal Wilson 95% interval '+pct(x.reference_fraction_ci95[0])+'–'+pct(x.reference_fraction_ci95[1])+')':''),'<span class="badge ambiguous">'+esc(confidenceLabel(x))+'</span>',esc(confidentSupport(x)),(confidenceEligible?'':'Panel-local only; global tier not assessed · ')+n(x.confident_reference_reads)+' / '+n(x.confident_alternate_reads)+' / '+n(x.confident_other_allele_reads)+' / '+n(x.confident_depth),n(x.reference_reads)+' / '+n(x.callable_depth),n(x.alternate_reads),n(x.other_allele_reads),n(x.unanchored_reads),x.kind==='snv'?(x.base_counts||[0,0,0,0]).map(n).join(' / '):'—',n(x.unknown_reads)+' / '+n(x.conflicting_reads)+' / '+n(x.ambiguous_mapping_reads),esc((x.genes||[]).join(', '))+(x.frameshift?(x.genes||[]).length?' · potential alternate-allele frameshift (length not divisible by 3)':'Non-triplet indel (outside predicted genes)':'')]));
-
- if(variants.sites_truncated)evidence+='<p class="small caution">The report retains bounded variant examples. Use <a href="../small_variants.tsv">small_variants.tsv</a> for every observed site; filtering this table only searches retained examples. Example retention is bounded; the complete TSV retains every observed site. Optional mapping-confidence annotations do not remove all-mapping flags.</p>';
- evidence+=table('Large-indel read evidence',['Region','Type','Length','Supporting reads','Ambiguous reads'],(c.large_indels||[]).map(x=>[regionButton(x.start,x.end,x.wraps_origin),esc(x.kind),n(x.length)+' bp',n(x.read_support),n(x.ambiguous_reads)+(x.uncertain?' · uncertain':'')]));
- evidence+=table('Repeat-covered spans',['Region','Length'],intervals.map(x=>[regionButton(x.start,x.end,false),n(x.end-x.start)+' bp']));
- evidence+=table('Ribosomal-protein hits',['Family','Gene region','Strand','Score'],hits.map(x=>[esc(x.family),regionButton(x.start,x.end,false),esc(x.strand),Number(x.score||0).toFixed(2)]));
- el('evidence').innerHTML=evidence;el('evidence').querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{if(b.dataset.wrap==='true')view(0,len);else focus(Number(b.dataset.a),Number(b.dataset.b));});
-}
-el('variant-filter').onchange=renderEvidence;renderEvidence();
-let details=[['Whole-contig GC',pct(structure.gc_fraction)+'; denominator is canonical A/C/G/T only.'],['GC display',n(gcBins.length)+' windows on a fixed 0–100% axis; undefined windows are gaps. GC and depth use independent display bins on aligned coordinates.'],['Chimera assessment',chimera.status||'Not assessed'],['Chimera method',chimera.method||'Not assessed'],['Taxonomy','Not assessed. GC or coverage shifts alone do not establish a taxonomic chimera. Multi-copy single-copy-gene screening is also not assessed; RP hits are a separate circle-specific check.'],['Mapping-confidence status',variants.mapping_confidence_status||'Not assessed'],['Mapping-confidence scope',variants.mapping_confidence_scope||'The optional tier requires nonsecondary MAPQ ≥10 votes at callable depth ≥10 to corroborate the raw disagreement.'],['Mapping-confidence note',variants.mapping_confidence_note||'Mapping confidence does not establish an assembly error. Base qualities and strand balance are not filtered.'],['Default variant disagreements',n(flagCount)+' all-retained-mapping minority or unsupported sites or alleles. Secondary and low-MAPQ records remain included. The optional confidence annotation does not suppress these flags.'],['Mapping-confident unsupported',n(confidenceEligible?variants.mapping_confident_unsupported_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_unsupported_indels:0)+' small indels.'],['Mapping-confident minority',n(confidenceEligible?variants.mapping_confident_minority_snvs:0)+' SNVs; '+n(confidenceEligible?variants.mapping_confident_minority_indels:0)+' small indels.'],['All retained mappings','Alignment-record allele evidence includes primary, supplementary and secondary mappings without a MAPQ or base-quality filter. Minority evidence may reflect strain mixture, ambiguous mapping or read error. This is an adaptation of the paper workflow, not a bit-identical anvi’o reproduction.'],['Variant support unit',supportUnit(variants.support_unit||'alignment_records_with_circular_index_copy_deduplication')],['Optional confidence support unit',supportUnit(variants.confident_support_unit||'unique_unconflicted_source_reads')],['Coverage and variant depth','The coverage track counts distinct source-read unions. Variant allele depth counts retained alignment observations, so multiple mappings can increase variant depth above plotted coverage. Circular index-copy-equivalent placements count once.'],['All-mapping observed small variants',n(variants.snv_sites)+' SNV sites; '+n(variants.indel_sites)+' indel alleles. Pale bars include low-depth alternatives.'],['All-mapping reference unsupported',n(variants.unsupported_snvs)+' SNVs; '+n(variants.unsupported_indels)+' small indels.'],['All-mapping reference minority',n(variants.minority_snvs)+' SNVs; '+n(variants.minority_indels)+' small indels.'],['All-mapping variant support rule','Callable depth at least '+n(variants.min_callable_depth||10)+'; reference unsupported means zero reference support, reference minority means reference support below 50%, while ≥50% is reference supported. Small indels are 1–'+n(variants.max_indel_length||50)+' bp. No base-quality filter; repetitive/alternative alignments may be ambiguous.'],['All-mapping callable positions',n(variants.callable_bases)+' bases with callable support; '+n(variants.low_depth_sites)+' observed sites below callable depth; '+n(variants.unassessed_sites)+' ambiguous or unassessed sites.'],['All-mapping unsupported variant rate',Number(variants.unsupported_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.unsupported_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.unsupported_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['All-mapping minority variant rate',Number(variants.minority_per_mb_assembly||0).toFixed(2)+' SNV sites + indel alleles per Mb of assembly; '+(variants.minority_per_mb_callable==null?'SNV callable-base rate not assessed':Number(variants.minority_per_mb_callable).toFixed(2)+' SNV sites per Mb of callable bases')],['Alignment observations and ambiguity','Reference and alternate alleles from different retained alignments of the same read both contribute. Other-allele alignment records contribute to callable depth. Indel alignment records without sufficient anchors are shown separately. Conflicting-read counts describe unique source reads with incompatible placements; they are a separate diagnostic and are not added to the alignment-record denominator. Optional confidence annotations use only unique unconflicted source-read votes.'],['Reference fraction interval','Nominal Wilson 95% intervals describe the observed alignment-record fraction. Alternative mappings from a source read are not independent. These intervals are not calibrated confidence intervals for an assembly error and do not model read error or strain mixture.'],['Mapping-confident gene impact',n((variants.mapping_confident_affected_genes||[]).length)+' predicted genes overlap a mapping-confident disagreement; this remains a candidate signal, not proven loss of function.'],['Mapping-confident potential frameshift genes',n((variants.mapping_confident_frameshift_genes||[]).length)+' genes overlap a mapping-confident non-triplet indel.'],['All-mapping gene impact',n((variants.affected_genes||[]).length)+' predicted genes overlap reference-minority or unsupported variants; predicted overlap does not prove loss of function.'],['All-mapping unsupported-variant genes',n((variants.unsupported_genes||[]).length)+' genes overlap a reference-unsupported site.'],['All-mapping minority-variant genes',n((variants.minority_genes||[]).length)+' genes overlap a reference-minority site.'],['All-mapping potential frameshift genes',n((variants.frameshift_genes||[]).length)+' genes overlap a reference-minority or unsupported indel whose length is not divisible by 3; this is a predicted coding effect, not a proven disrupted gene.'],['Repeat assessment',repeats.status||'Not assessed'],['Repeat-covered fraction',(Number(repeats.repeat_fraction||0)*100).toFixed(2)+'% ('+n(repeats.repeat_bases)+' bp)'],['RP assessment',rp.status||'Not assessed'],['Distinct RP families',n(rp.family_count)],['Circular status',data.circular_status===null?'Unknown; circular flags cannot be established':data.circular_status?'Circular':'Linear'],['Display resolution',bins.length?n(bins.length)+' depth bins. Zoom does not reconstruct within-bin values.':'No depth display bins available.'],['Clipping display','Solid orange ticks identify flagged exact sites; dashed ticks identify conservative unsupported junctions. Raw endpoint bins are optional, initially hidden gray context; pooled bin counts are not exact-site clipping fractions.'],['Breakpoint display','Gray markers summarize structural read evidence, including large indels; they are not confirmed bad joins. Red identifies the stricter possible-chimera heuristic. Both are visible by default.'],['Coordinates','Viewer: 1-based inclusive; JSON and TSV: 0-based half-open. Circular deletion ends may exceed contig length in JSON/TSV; this viewer wraps those regions across the origin.'],['Interpretation','Candidate signals. This report does not establish assembly correctness or assess strain phasing.']];el('assessment-details').innerHTML=details.map(([k,v])=>'<div class="assessment-line"><strong>'+esc(k)+': </strong>'+esc(v)+'</div>').join('');
-const repeatPlot=el('repeat-dotplot'),repeatLines=Array.from(repeatPlot.querySelectorAll('.repeat-hit'));
-let appliedRepeatFilter={minLength:0,minIdentity:0,orientation:'all'};
-function filterRepeatPlot(){
- const numeric=value=>Number.isFinite(Number(value))?Number(value):0;
- const minLength=Math.max(0,numeric(el('repeat-min-length').value)),minIdentity=Math.max(0,Math.min(100,numeric(el('repeat-min-identity').value)))/100,orientation=el('repeat-orientation').value;let shown=0;
- appliedRepeatFilter={minLength,minIdentity,orientation};
- for(const line of repeatLines){const visible=Number(line.dataset.alignedBases)>=minLength&&Number(line.dataset.identity)>=minIdentity&&(orientation==='all'||line.dataset.orientation===orientation);line.style.display=visible?'':'none';if(visible)shown++;}
- const empty=repeatPlot.querySelector('.repeat-filter-empty');if(empty)empty.style.display=shown?'none':'';
- el('repeat-visible-count').textContent=n(shown)+' of '+n(repeatLines.length)+' retained alignments shown.';
- const overview=svg.querySelector('[data-signal="repeats"]');
- if(overview){
-  const spans=[];
-  for(const hit of repeats.alignments||[]){
-   const qs=Number(hit.query_start),qe=Number(hit.query_end),ts=Number(hit.target_start),te=Number(hit.target_end),identity=Number(hit.identity),dir=hit.strand==='-'?'inverted':'direct';
-   if(!(Number(hit.alignment_length)>=minLength)||typeof hit.identity!=='number'||!Number.isFinite(identity)||identity<minIdentity||identity>1||orientation!=='all'&&orientation!==dir||![qs,qe,ts,te].every(Number.isFinite)||qs<0||ts<0||qs>=qe||ts>=te||qe>len||te>len||dir==='direct'&&qs===ts&&qe===te)continue;
-   spans.push([qs,qe],[ts,te]);
-  }
-  spans.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const merged=[];
-  for(const span of spans){const last=merged[merged.length-1];if(last&&span[0]<=last[1])last[1]=Math.max(last[1],span[1]);else merged.push(span.slice());}
-  overview.innerHTML='';
-  for(const [a,b] of merged){const rect=document.createElementNS('http://www.w3.org/2000/svg','rect');for(const [key,value] of Object.entries({x:1000*a/len,y:508,width:1000*(b-a)/len,height:24}))rect.setAttribute(key,value);const title=document.createElementNS('http://www.w3.org/2000/svg','title');title.textContent='Repeat alignment positions '+n(a+1)+'–'+n(b)+'; display minimum '+n(minLength)+' bp';rect.appendChild(title);overview.appendChild(rect);}
- }
-}
-for(const id of ['repeat-min-length','repeat-min-identity'])el(id).addEventListener('input',filterRepeatPlot);el('repeat-orientation').addEventListener('change',filterRepeatPlot);filterRepeatPlot();
-el('save-repeat-svg').onclick=()=>{
- const copy=repeatPlot.cloneNode(true);for(const [key,value] of Object.entries({viewBox:'-80 -40 720 760',width:720,height:760}))copy.setAttribute(key,value);
- const background=copy.querySelector('.repeat-plot-background');if(background)for(const [key,value] of Object.entries({x:-80,y:-40,width:720,height:760}))background.setAttribute(key,value);
- copy.querySelectorAll('.repeat-hit').forEach(line=>{if(line.style.display==='none')line.remove();});
- for(const [x,color,label] of [[64,'#167d8d','Direct (+)'],[220,'#8753a5','Inverted (−)']]){svgNode(copy,'line',{x1:x,y1:650,x2:x+24,y2:650,stroke:color,'stroke-width':3});svgNode(copy,'text',{x:x+32,y:654,'font-family':'sans-serif','font-size':12},label);}
- svgNode(copy,'text',{x:-36,y:688,'font-family':'sans-serif','font-size':11},'Opacity 0.2–1: 80–100% identity (clamped). Dashed diagonal: guide only; not exhaustive.');
- svgNode(copy,'text',{x:-36,y:710,'font-family':'sans-serif','font-size':10},'Display minimum '+n(appliedRepeatFilter.minLength)+' bp; '+(100*appliedRepeatFilter.minIdentity).toFixed(1)+'% identity; '+appliedRepeatFilter.orientation+'; '+el('repeat-visible-count').textContent.split(' retained')[0]+' retained pairs shown.');
- saveSvg(copy,'contig-self-alignment.svg');
-};
-// Export axes in a fixed outer canvas. The nested signal SVG keeps the current
-// genomic viewBox; zooming therefore cannot stretch or crop labels and titles.
-const svgNs='http://www.w3.org/2000/svg';
-function svgNode(parent,tag,attrs={},text=null){const node=document.createElementNS(svgNs,tag);for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);if(text!==null)node.textContent=text;if(parent)parent.appendChild(node);return node;}
-function saveSvg(copy,filename){const blob=new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-function signalExport(){
- const left=215,top=64,width=1000,bottom=top+plotHeight;
- const out=svgNode(null,'svg',{xmlns:svgNs,width:1250,height:850,viewBox:'0 0 1250 850',role:'img','aria-label':'Read support and diagnostic evidence for '+c.id});
- svgNode(out,'rect',{width:1250,height:850,fill:'white'});
- svgNode(out,'title',{},c.id+' — bases '+n(Math.floor(first)+1)+'–'+n(Math.ceil(last)));
- const labels=svgNode(out,'g',{'font-family':'sans-serif','font-size':12,fill:'#23364a'});
- svgNode(labels,'text',{x:left,y:26,'font-size':17,'font-weight':600},c.id+' — read support and diagnostic evidence');
- svgNode(labels,'text',{x:left,y:46},'Bases '+n(Math.floor(first)+1)+'–'+n(Math.ceil(last))+'; enabled tracks and selected region');
- const copy=svg.cloneNode(true),cross=copy.querySelector('#crosshair');if(cross)cross.remove();
- for(const [key,value] of Object.entries({x:left,y:top,width,height:plotHeight,overflow:'hidden',preserveAspectRatio:'none'}))copy.setAttribute(key,value);
- out.appendChild(copy);
- const axes=svgNode(out,'g',{'data-export-axes':'signal','font-family':'sans-serif','font-size':12,fill:'#23364a'});
- const line=(x1,y1,x2,y2)=>svgNode(axes,'line',{x1,y1,x2,y2,stroke:'#526677','stroke-width':1});
- const tick=(y,text)=>{line(left-6,top+y,left,top+y);svgNode(axes,'text',{x:left-10,y:top+y+4,'text-anchor':'end'},text);};
- const axis=(a,b)=>line(left,top+a,left,top+b);
- const visible=name=>{const g=svg.querySelector('[data-signal="'+name+'"]');return Boolean(g)&&g.style.display!=='none';};
- if(visible('coverage')){axis(10,165);for(const [y,value] of [[10,max],[87.5,max/2],[165,0]])tick(y,n(value));svgNode(axes,'text',{transform:'translate(74 '+(top+87.5)+') rotate(-90)','text-anchor':'middle'},'Depth (distinct reads)');}
- if(visible('gc')){axis(190,290);for(const [y,value] of [[190,100],[240,50],[290,0]])tick(y,value+'%');svgNode(axes,'text',{transform:'translate(74 '+(top+240)+') rotate(-90)','text-anchor':'middle'},'GC content (%)');}
- for(const [name,y,title] of [['snvs',452,'SNV sites/bin'],['indels',492,'Indel alleles/bin']])if(visible(name)){const g=svg.querySelector('[data-signal="'+name+'"]'),count=Number(g.dataset.maxCount)||1;axis(y-27,y);tick(y-27,n(count));tick(y,'0');svgNode(axes,'text',{x:left-76,y:top+y-10,'text-anchor':'end','font-size':11},title);}
- for(const [names,y,title] of [[['gaps'],320,'Zero depth'],[['clips','clip-context'],360,'Clipping'],[['chimera'],400,'Breakpoints'],[['repeats'],520,'Repeats'],[['rp'],560,'RP genes']])if(names.some(visible))tick(y,title);
- svgNode(axes,'text',{transform:'translate(22 '+(top+plotHeight/2)+') rotate(-90)','text-anchor':'middle','font-size':14},'Read support and diagnostic tracks');
- line(left,bottom,left+width,bottom);
- const lo=Math.min(len,Math.ceil(first)+1),hi=Math.min(len,Math.ceil(last)),count=Math.min(5,Math.max(1,hi-lo+1)),seen=new Set();
- for(let i=0;i<count;i++){const position=lo+Math.floor((hi-lo)*(count===1?0:i/(count-1)));if(seen.has(position))continue;seen.add(position);const x=left+width*(position-1-first)/(last-first);line(x,bottom,x,bottom+7);svgNode(axes,'text',{x,y:bottom+26,'text-anchor':'middle','data-position-bp':position},n(position));}
- svgNode(axes,'text',{x:left+width/2,y:bottom+52,'text-anchor':'middle','font-size':14},'Contig position (bp; 1-based)');
- const notes=svgNode(out,'g',{'font-family':'sans-serif','font-size':11,fill:'#526677'});
- for(const [i,text] of [
-  'Depth: blue mean, pale minimum–maximum; GC: green. Variant bins: gray observed, colored reference minority or unsupported.',
-  'Clipping: orange exact-site warnings; dashed unsupported junctions; faint gray optional raw endpoint context.',
-  'Breakpoints: gray structural read evidence; red possible chimera. Gray evidence alone does not establish a misassembly.',
-  'Repeat spans: purple, display minimum '+n(appliedRepeatFilter.minLength)+' bp; ribosomal-protein genes: teal. Display filters leave screening flags and measurements unchanged.'
- ].entries())svgNode(notes,'text',{x:left,y:bottom+82+20*i},text);
- return out;
-}
-el('save-svg').onclick=()=>saveSvg(signalExport(),'contig-region.svg');view(0,len);
-})();
-"##;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,10 +1059,6 @@ mod tests {
         ] {
             assert!(panel.contains(&format!("../{link}")));
         }
-        assert!(VIEWER_SCRIPT.contains("minLength"));
-        assert!(VIEWER_SCRIPT.contains("minIdentity"));
-        assert!(VIEWER_SCRIPT.contains("line.dataset.orientation===orientation"));
-        assert!(VIEWER_SCRIPT.contains("contig-self-alignment.svg"));
     }
 
     #[test]
@@ -1211,7 +1078,6 @@ mod tests {
         }
         let page = index_page(&json!([]), &json!({})).unwrap();
         assert!(page.contains("Has repeat self-alignments"));
-        assert!(INDEX_SCRIPT.contains("f==='self-repeat'&&c.repeat_alignment_count>0"));
     }
 
     #[test]
@@ -1326,7 +1192,7 @@ mod tests {
                 write_report(out.path(), &report)
             })?;
             let actual = files(out.path())?;
-            assert_eq!(actual.len(), contigs.len() + 6);
+            assert_eq!(actual.len(), contigs.len() + 4);
             if let Some(expected) = &expected {
                 assert_eq!(&actual, expected);
             } else {
@@ -1354,9 +1220,28 @@ mod tests {
         assert_eq!(page.matches("<iframe").count(), 1);
         assert!(!page.contains("src=\"contigs/"));
         assert!(!page.contains("https://"));
-        assert!(!INDEX_SCRIPT.contains("fetch("));
-        assert!(INDEX_SCRIPT.contains("padStart(8,'0')"));
-        assert!(INDEX_SCRIPT.contains("slice(0,limit)"));
+        assert!(page.contains("src=\"assets/diagnostics.js\""));
+    }
+
+    #[test]
+    fn compiled_viewer_is_embedded_and_pileup_export_is_available() -> Result<()> {
+        for (bytes, encoded) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+        ] {
+            assert_eq!(base64(bytes), encoded);
+        }
+        let script = browser_script()?;
+        assert!(script.contains("wasm_bindgen.initSync({module:Uint8Array.from(atob("));
+        assert!(script.contains("Generated from diagnostics-web Rust sources"));
+        let page = contig_page(&json!({"contig":{"id":"x","length":1}}))?;
+        assert!(page.contains("id=\"pileup-save-svg\" disabled"));
+        assert!(page.contains("id=\"pileup-export-status\""));
+        assert!(page.contains("src=\"../assets/diagnostics.js\""));
+        assert!(!page.contains("src=\"../assets/pileup.js\""));
+        Ok(())
     }
 
     #[test]
