@@ -10,6 +10,9 @@ The CLI requires a subcommand: `turboasm asm` assembles reads, and
 `turboasm diag` inspects an existing assembly. Assembly options follow `asm`.
 Run `turboasm --help`, `turboasm asm --help` or `turboasm diag --help` for usage.
 `diagnose` remains an alias for `diag`.
+The [diagnostics report](#separate-assembly-diagnostics) combines coverage, GC,
+clipping, variants, repeats, gene annotations and read-position pileups in an
+offline interactive viewer. It accepts contigs from TurboASM or other assemblers.
 
 The algorithm represents each read as an ordered sequence of minimizers and
 assembles this smaller representation before reconstructing nucleotide contigs:
@@ -79,13 +82,13 @@ is eligible. This dispatch is enabled by default, including builds targeting
 For an x86-64 build with an AVX2 baseline and automatic Edlib AVX-512 dispatch:
 
 ```sh
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
 To also compile the optional POA AVX-512 support:
 
 ```sh
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked --features poa-avx512
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --features poa-avx512
 ```
 
 Both builds enable Edlib's runtime dispatch. `poa-avx512` controls the separate
@@ -179,14 +182,41 @@ intervals, SNVs, small indels, possible chimeric junctions, repeat spans and
 ribosomal-protein annotations. Controls allow contig selection and zooming;
 JSON and TSV outputs retain the underlying statistics.
 
+Use the same original reads to inspect assemblies produced by different tools.
+Each assembly is mapped and assessed independently; provide its topology metadata
+when the FASTA headers do not identify circular contigs.
+
 ```sh
-turboasm diag --input reads.fastq.gz --contigs assembly/contigs.fasta \
+./target/release/turboasm diag --input reads.fastq.gz --contigs assembly/contigs.fasta \
   --out-dir diagnostics --threads 32 --memory-gb 8
 ```
 
-Open `diagnostics/report.html` in a browser. Keep its `contigs` and `assets`
-subdirectories beside it when copying the report. No server, Python, external mapper or internet
-connection is needed. Use `--nanopore` for nanopore read-mapping parameters.
+For Nanopore reads and an assembly with separate topology metadata:
+
+```sh
+./target/release/turboasm diag --input nanopore.fastq.gz --contigs contigs.fasta.gz \
+  --nanopore --circular-metadata topology.tsv --out-dir nanopore-diagnostics
+```
+
+Open `diagnostics/report.html` in a browser with WebAssembly support. Keep the
+complete output directory together, including `assets/`, `contigs/` and
+`pileup/`, when sharing it. No server, Python, external mapper or internet
+connection is needed. Diagnostics accepts multiple plain or gzip-compressed
+FASTA/FASTQ read files after `--input`; its output directory must be absent or
+empty. HiFi mapping is the default; `--nanopore` selects Nanopore parameters.
+
+Start with the searchable contig list and its evidence filters, select a contig,
+then zoom to a region or hover over a track to inspect the underlying evidence.
+The report offers separate SVG exports for the current signal tracks, repeat
+dotplot and complete selected read-pileup window.
+
+| Output | Contents |
+|---|---|
+| `report.html`, `assets/`, `contigs/`, `pileup/` | Offline interactive report and read-position tiles |
+| `report.json`, `summary.tsv` | Structured measurements, methods and per-contig summary |
+| `small_variants.tsv` | All observed SNVs and small indels, support counts and gene overlaps |
+| `genes.tsv` | Predicted gene coordinates, strands and window-edge status |
+| `repeat_summary.tsv`, `repeat_alignments.tsv`, `repeat_families.tsv` | Repeat measurements, representative matches and observed family loci |
 
 Read mapping runs in parallel through the in-process Rust mapper. All contigs
 share one reference index, with known circles doubled, and every input file is
@@ -359,12 +389,7 @@ explicitly. The report records these choices. `--memory-gb` tunes scratch
 buffering; it does not split the reference index or impose a hard process limit.
 Diagnostics run only when explicitly requested.
 
-## Accuracy
-A few common errors assemblers may have are computed and compared with other assemblers using the HADs dataset.
-
-<div align="center">
-  <img width="75%" src ="HADS-four-assembler-check.jpg">
-</div>
+## Dependencies and license
 
 TurboASM uses Murmur3 for default universal selection and SIMD ntHash from
 [seq-hash](https://github.com/rust-seq/seq-hash) through
