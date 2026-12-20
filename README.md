@@ -394,24 +394,3 @@ the imperfect self-alignment fallback, and incomplete searches are labelled
 explicitly. The report records these choices. `--memory-gb` tunes scratch
 buffering; it does not split the reference index or impose a hard process limit.
 Diagnostics run only when explicitly requested.
-
-## Dependencies and license
-
-TurboASM uses Murmur3 for default universal selection and SIMD ntHash from
-[seq-hash](https://github.com/rust-seq/seq-hash) through
-[SimdMinimizers](https://github.com/rust-seq/simd-minimizers) for optional
-ntHash/window profiles,
-[needletail](https://github.com/onecodex/needletail), petgraph and Rayon.
-Mapping, nucleotide POA and ANI estimation are local Rust modules adapted from
-[rammap](https://github.com/jwanglab/rammap),
-[minipoa-rs](https://github.com/jianshu93/minipoa-rs) and
-[TurboANI](https://github.com/jianshu93/TurboANI), respectively. Nanopore
-minimizer-space correction follows the sparse/dense overlap and weighted
-consensus approach of [nanoMDBG](https://doi.org/10.1038/s41467-026-69760-y).
-No separate mapper, POA or ANI executable is
-required.
-
-TurboASM's own code uses the MIT license. Required copyright notices for
-incorporated MIT code are retained in [LICENSE](LICENSE). The linked
-`frag_gene_scan_rs` dependency is GPL-3.0-or-later; its upstream license is
-[available here](https://gitlab.com/Jianshu_Zhao/fraggenescanrs/-/blob/main/LICENSE).
