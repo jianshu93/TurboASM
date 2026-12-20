@@ -182,6 +182,12 @@ intervals, SNVs, small indels, possible chimeric junctions, repeat spans and
 ribosomal-protein annotations. Controls allow contig selection and zooming;
 JSON and TSV outputs retain the underlying statistics.
 
+[Open the interactive Zymo HiFi example](https://jianshu93.github.io/site-assets/turboasm-diag-zymo/report.html):
+six example contigs from an assembly of 55,034 reads (500 Mb) from
+[SRR13128014](https://www.ncbi.nlm.nih.gov/sra/SRR13128014). This is a testing subset,
+not the full dataset. The demo retains the original full-assembly mapping evidence;
+its downloadable JSON and TSV files cover all 278 contigs.
+
 Use the same original reads to inspect assemblies produced by different tools.
 Each assembly is mapped and assessed independently; provide its topology metadata
 when the FASTA headers do not identify circular contigs.
